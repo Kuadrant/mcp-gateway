@@ -156,6 +156,25 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		assert.Nil(t, s)
 	})
 
+	t.Run("invalid 2025 outputSchema: omitted", func(t *testing.T) {
+		m := newLegacyMock(dual, "2026-07-28")
+		bad := map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "strng"}}}
+		m.legacyTools = []mcp.Tool{
+			{Name: "get_me", InputSchema: map[string]any{"type": "object"}, OutputSchema: bad},
+			{Name: "ok", InputSchema: map[string]any{"type": "object"}, OutputSchema: legacyOut},
+		}
+		man, err := NewUpstreamMCPManager(m, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
+		require.NoError(t, err)
+		man.manage(context.Background(), eventTypeTimer)
+
+		s, known := man.StatefulOutputSchema("gh_get_me")
+		assert.True(t, known)
+		assert.Nil(t, s, "invalid 2025 schema not served")
+		s, known = man.StatefulOutputSchema("gh_ok")
+		assert.True(t, known)
+		assert.Equal(t, legacyOut, s, "valid sibling kept")
+	})
+
 	t.Run("listed over 2025: no legacy listing", func(t *testing.T) {
 		m := newLegacyMock(dual, "2025-11-25")
 		man, err := NewUpstreamMCPManager(m, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)

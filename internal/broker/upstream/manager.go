@@ -981,7 +981,8 @@ func (man *MCPManager) needsLegacyListing() bool {
 
 // fetchStatefulOutputSchemas lists the upstream over a 2025 session and maps
 // each served tool name to its 2025 outputSchema. Returns nil on failure, so
-// the broker falls back to dropping outputSchema for these tools.
+// the broker falls back to dropping outputSchema for these tools. a schema
+// that fails the output-schema checks the 2026 listing gets is omitted.
 func (man *MCPManager) fetchStatefulOutputSchemas(ctx context.Context) map[string]any {
 	ctx, cancel := context.WithTimeout(ctx, legacyListTimeout)
 	defer cancel()
@@ -993,9 +994,16 @@ func (man *MCPManager) fetchStatefulOutputSchemas(ctx context.Context) map[strin
 	}
 	schemas := make(map[string]any, len(res.Tools))
 	for _, t := range res.Tools {
-		if t != nil {
-			schemas[prefixedName(man.mcp.GetPrefix(), t.Name)] = t.OutputSchema
+		if t == nil {
+			continue
 		}
+		schema := t.OutputSchema
+		if errs := ValidateOutputSchema(schema); len(errs) > 0 {
+			man.logger.WarnContext(ctx, "invalid outputSchema on a 2025 session; omitted for 2025 clients",
+				"upstream mcp server", man.mcp.ID(), "tool", t.Name, "errors", errs)
+			schema = nil
+		}
+		schemas[prefixedName(man.mcp.GetPrefix(), t.Name)] = schema
 	}
 	return schemas
 }
