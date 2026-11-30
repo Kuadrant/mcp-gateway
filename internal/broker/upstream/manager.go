@@ -237,10 +237,6 @@ type MCPManager struct {
 	// legacyListed records whether the last tools fetch needed the 2025
 	// listing, so a change in either direction rebuilds the stateful cache.
 	legacyListed bool
-	// newSession is set when Connect opens a new upstream session, whose 2025
-	// definitions may differ from the last listing (e.g. an upgraded upstream).
-	// only touched from the manage loop.
-	newSession bool
 
 	promptsServer PromptsAdderDeleter
 	// serverPrompts is an internal copy with prefixed names
@@ -517,7 +513,6 @@ func (man *MCPManager) registerCallbacks() func() {
 		}
 	})
 	return func() {
-		man.newSession = true
 		man.mcp.OnConnectionLost(func(err error) {
 			man.logger.Warn("connection lost, clearing session for reconnect", "upstream mcp server", man.mcp.ID(), "error", err)
 			_ = man.mcp.Disconnect()
@@ -631,26 +626,17 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 					man.recordBackendError(span, toolErr)
 					man.logger.ErrorContext(ctx, "tool conflict detected", "upstream mcp server", man.mcp.ID(), "error", toolErr)
 				} else {
+					// re-list over 2025 on every tools fetch: the 2025 definitions
+					// can change with no change the 2026 diff can see
 					needsLegacy := man.needsLegacyListing()
-					// a list_changed may only change the 2025 definitions, which
-					// the 2026 diff cannot see
-					refreshLegacy := needsLegacy && (len(toAdd) > 0 || len(toRemove) > 0 ||
-						event == eventTypeToolNotification || man.newSession || man.statefulOutputSchemas == nil)
-					man.newSession = false
 					var legacySchemas map[string]any
-					if refreshLegacy {
+					if needsLegacy {
 						legacySchemas = man.fetchStatefulOutputSchemas(ctx)
 					}
 					man.toolsLock.Lock()
-					prevSchemas := man.statefulOutputSchemas
-					switch {
-					case !needsLegacy:
-						man.statefulOutputSchemas = nil
-					case refreshLegacy:
-						man.statefulOutputSchemas = legacySchemas
-					}
 					statefulChanged := needsLegacy != man.legacyListed ||
-						!reflect.DeepEqual(prevSchemas, man.statefulOutputSchemas)
+						!reflect.DeepEqual(man.statefulOutputSchemas, legacySchemas)
+					man.statefulOutputSchemas = legacySchemas
 					man.legacyListed = needsLegacy
 					man.tools = fetched
 					numberOfTools = len(fetched)
