@@ -87,29 +87,29 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		_, known = man.StatefulOutputSchema("gh_absent")
 		assert.False(t, known)
 
-		// unchanged tool set: no re-list
-		man.manage(context.Background(), eventTypeTimer)
-		assert.Equal(t, 1, m.legacyCalls)
-		assert.Equal(t, 0, gw.notified)
-
-		// reconnected over 2026 with only the 2025 definition changed: re-listed
-		legacyOut2 := map[string]any{"type": "object", "properties": map[string]any{"y": map[string]any{"type": "string"}}}
-		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}, OutputSchema: legacyOut2}}
-		_ = m.Disconnect()
+		// timer poll, nothing changed: re-listed, no rebuild
 		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 2, m.legacyCalls)
-		s, known = man.StatefulOutputSchema("gh_get_me")
-		assert.True(t, known)
-		assert.Equal(t, legacyOut2, s)
-		assert.Equal(t, 1, gw.notified)
+		assert.Equal(t, 0, gw.notified)
 
-		// list_changed with only the 2025 definition changed: re-listed
+		// timer poll with only the 2025 schema removed (no list_changed, no
+		// reconnect): re-listed
 		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
-		man.manage(context.Background(), eventTypeToolNotification)
+		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 3, m.legacyCalls)
 		s, known = man.StatefulOutputSchema("gh_get_me")
 		assert.True(t, known)
 		assert.Nil(t, s, "2025 schema removed upstream")
+		assert.Equal(t, 1, gw.notified)
+
+		// list_changed with only the 2025 definition changed: re-listed
+		legacyOut2 := map[string]any{"type": "object", "properties": map[string]any{"y": map[string]any{"type": "string"}}}
+		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}, OutputSchema: legacyOut2}}
+		man.manage(context.Background(), eventTypeToolNotification)
+		assert.Equal(t, 4, m.legacyCalls)
+		s, known = man.StatefulOutputSchema("gh_get_me")
+		assert.True(t, known)
+		assert.Equal(t, legacyOut2, s)
 		assert.Equal(t, 2, gw.notified)
 
 		// reconnected over 2025: the 2025 schemas no longer apply
@@ -149,7 +149,7 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		m.legacyErr = nil
 		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
 		man.manage(context.Background(), eventTypeTimer)
-		assert.Equal(t, 2, m.legacyCalls, "retried while unknown")
+		assert.Equal(t, 2, m.legacyCalls, "retried next poll")
 		assert.Equal(t, 1, gw.notified, "late listing rebuilds the stateful cache")
 		s, known := man.StatefulOutputSchema("gh_get_me")
 		assert.True(t, known)
