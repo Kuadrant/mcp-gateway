@@ -495,7 +495,7 @@ func TestRouter202607_StatefulOnlyToolRejected(t *testing.T) {
 		MCPMethod: MethodToolCall,
 		MCPName:   "mytool",
 		RequestID: "req-1",
-		Parsed:    &MCPRequest{ID: ptr.To(7), JSONRPC: "2.0", Method: "tools/call", Params: map[string]any{"name": "mytool"}},
+		Parsed:    &MCPRequest{ID: ptr.To(7), JSONRPC: "2.0", Method: "tools/call", Params: &Params{Name: "mytool"}},
 	}
 
 	decision := router.RouteRequest(context.Background(), req)
@@ -528,7 +528,7 @@ func TestRouter202607_StatefulOnlyPromptRejected(t *testing.T) {
 		MCPMethod: MethodPromptGet,
 		MCPName:   "myprompt",
 		RequestID: "req-2",
-		Parsed:    &MCPRequest{ID: ptr.To(7), JSONRPC: "2.0", Method: "prompts/get", Params: map[string]any{"name": "myprompt"}},
+		Parsed:    &MCPRequest{ID: ptr.To(7), JSONRPC: "2.0", Method: "prompts/get", Params: &Params{Name: "myprompt"}},
 	}
 
 	decision := router.RouteRequest(context.Background(), req)
