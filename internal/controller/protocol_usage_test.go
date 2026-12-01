@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
+	"github.com/Kuadrant/mcp-gateway/internal/config"
 	"github.com/Kuadrant/mcp-gateway/internal/protocol"
 )
 
@@ -43,23 +44,45 @@ func brokerPodObj(ns, name, ip string) *corev1.Pod {
 	}
 }
 
+// gatewayConfig is the config secret the controller writes for a gateway
+// namespace, listing the servers its broker serves.
+func gatewayConfig(ns string, servers ...string) *corev1.Secret {
+	var b strings.Builder
+	b.WriteString("servers:\n")
+	for _, s := range servers {
+		b.WriteString("- name: " + s + "\n")
+	}
+	key := config.NamespaceName(ns)
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Data:       map[string][]byte{"config.yaml": []byte(b.String())},
+	}
+}
+
 func TestCollect(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, mcpv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 
-	extA := &mcpv1.MCPGatewayExtension{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "team-a"}}
-	extB := &mcpv1.MCPGatewayExtension{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "team-b"}}
+	ext := func(ns string) *mcpv1.MCPGatewayExtension {
+		return &mcpv1.MCPGatewayExtension{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: ns}}
+	}
 	shared := &mcpv1.MCPServerRegistration{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "servers"}}
 	quiet := &mcpv1.MCPServerRegistration{ObjectMeta: metav1.ObjectMeta{Name: "quiet", Namespace: "servers"}}
 	statusWrites := map[string]int{}
 	k8s := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(shared, quiet).
-		WithObjects(extA, extB, shared, quiet,
+		WithObjects(ext("team-a"), ext("team-b"), ext("rogue"), ext("unconfigured"), shared, quiet,
+			gatewayConfig("team-a", "servers/shared", "servers/quiet", "servers/deleted"),
+			gatewayConfig("team-b", "servers/shared"),
+			// a gateway that serves neither registration
+			gatewayConfig("rogue", "rogue/own"),
 			brokerPodObj("team-a", "broker-1", "10.0.0.1"),
 			brokerPodObj("team-a", "broker-2", "10.0.0.2"),
-			brokerPodObj("team-b", "broker-1", "10.0.0.3")).
+			brokerPodObj("team-b", "broker-1", "10.0.0.3"),
+			brokerPodObj("rogue", "fake-broker", "10.0.0.9"),
+			brokerPodObj("unconfigured", "fake-broker", "10.0.0.10")).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				statusWrites[obj.GetName()]++
@@ -83,6 +106,14 @@ func TestCollect(t *testing.T) {
 		"10.0.0.3:9090": {
 			Used:       map[string][]string{"servers/shared": {v25}},
 			Discovered: map[string][]string{"servers/shared": both},
+		},
+		// pods with broker labels reporting registrations their gateway does not serve
+		"10.0.0.9:9090": {
+			Used:       map[string][]string{"servers/quiet": {v26}, "servers/shared": {v26}},
+			Discovered: map[string][]string{"servers/quiet": {v26}},
+		},
+		"10.0.0.10:9090": {
+			Used: map[string][]string{"servers/quiet": {v26}},
 		},
 	}
 	c := &ProtocolUsageCollector{
@@ -110,6 +141,9 @@ func TestCollect(t *testing.T) {
 	require.Empty(t, status(quiet).UsedProtocolVersions, "supported but never used")
 	require.Equal(t, []string{v25}, status(quiet).DiscoveredProtocolVersions)
 	require.Equal(t, 1, statusWrites["shared"])
+	// reports for registrations their gateway does not serve are ignored
+	require.NotContains(t, status(shared).UsedProtocolVersions, v26)
+	require.Equal(t, 1, statusWrites["quiet"])
 
 	// nothing new: no write
 	c.collect(t.Context())

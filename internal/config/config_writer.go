@@ -322,6 +322,24 @@ func (srw *SecretReaderWriter) GatewayGuardrailsResolved(ctx context.Context, na
 	return cfg.GlobalGuardrails != nil, nil
 }
 
+// ServerNames returns the names of the servers in a config secret, which are
+// the servers that namespace's broker is configured to serve.
+func ServerNames(configSecret *corev1.Secret) (map[string]struct{}, error) {
+	raw := configSecret.Data[configFileName]
+	if s, ok := configSecret.StringData[configFileName]; ok {
+		raw = []byte(s)
+	}
+	cfg := &BrokerConfig{}
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal broker config: %w", err)
+	}
+	names := make(map[string]struct{}, len(cfg.Servers))
+	for i := range cfg.Servers {
+		names[cfg.Servers[i].Name] = struct{}{}
+	}
+	return names, nil
+}
+
 // globalGuardrailsEqual reports whether two possibly-nil GuardrailsConfig
 // values are equivalent, to avoid a no-op Secret update.
 func globalGuardrailsEqual(a, b *GuardrailsConfig) bool {

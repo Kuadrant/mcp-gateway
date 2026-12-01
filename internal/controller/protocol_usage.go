@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
+	"github.com/Kuadrant/mcp-gateway/internal/config"
 	"github.com/Kuadrant/mcp-gateway/internal/protocol"
 )
 
@@ -103,6 +104,14 @@ func (c *ProtocolUsageCollector) collect(ctx context.Context) {
 	used := map[string]map[string]struct{}{}
 	discovered := map[string]map[string]struct{}{}
 	for _, ns := range slices.Sorted(maps.Keys(namespaces)) {
+		served, err := c.servedServers(ctx, ns)
+		if err != nil {
+			c.Logger.Error("protocol usage: failed to read gateway config", "namespace", ns, "error", err)
+			continue
+		}
+		if len(served) == 0 {
+			continue
+		}
 		addrs, err := c.brokerAddrs(ctx, ns)
 		if err != nil {
 			c.Logger.Error("protocol usage: failed to list broker pods", "namespace", ns, "error", err)
@@ -114,8 +123,8 @@ func (c *ProtocolUsageCollector) collect(ctx context.Context) {
 				c.Logger.Debug("protocol usage: failed to read broker", "namespace", ns, "addr", addr, "error", err)
 				continue
 			}
-			addVersions(used, usage.Used)
-			addVersions(discovered, usage.Discovered)
+			addVersions(used, usage.Used, served)
+			addVersions(discovered, usage.Discovered, served)
 		}
 	}
 	servers := map[string]struct{}{}
@@ -132,9 +141,14 @@ func (c *ProtocolUsageCollector) collect(ctx context.Context) {
 	}
 }
 
-// addVersions merges per-server version lists into sets.
-func addVersions(into map[string]map[string]struct{}, from map[string][]string) {
+// addVersions merges per-server version lists into sets, keeping only servers
+// the reporting broker's gateway serves, so a pod posing as a broker cannot
+// write to registrations of other gateways.
+func addVersions(into map[string]map[string]struct{}, from map[string][]string, served map[string]struct{}) {
 	for server, versions := range from {
+		if _, ok := served[server]; !ok {
+			continue
+		}
 		set := into[server]
 		if set == nil {
 			set = map[string]struct{}{}
@@ -194,6 +208,16 @@ func mergeVersions(existing []string, observed map[string]struct{}) []string {
 		out = out[len(out)-maxUsedVersions:]
 	}
 	return out
+}
+
+// servedServers returns the servers the controller configured for the
+// namespace's gateway; none when it has no config secret yet.
+func (c *ProtocolUsageCollector) servedServers(ctx context.Context, ns string) (map[string]struct{}, error) {
+	secret := &corev1.Secret{}
+	if err := c.Reader.Get(ctx, config.NamespaceName(ns), secret); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return config.ServerNames(secret)
 }
 
 func (c *ProtocolUsageCollector) brokerAddrs(ctx context.Context, ns string) ([]string, error) {
