@@ -317,7 +317,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 
 		BeforeEach(func() {
 			// create gateway
-			gw := createTestGateway(gatewayName, "default")
+			gw := createTestGateway(gatewayName, "default", "test.mcp.local")
 			Expect(testK8sClient.Create(ctx, gw)).To(Succeed())
 
 			// create service
@@ -355,6 +355,30 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			deleteTestService(ctx, serviceName, "default")
 			deleteTestGateway(ctx, gatewayName, "default")
 		})
+
+		DescribeTable("should label the target HTTPRoute and become Ready", func(registrationNamespace, targetNamespace string) {
+			registration := createTestMCPServerRegistration(resourceName, registrationNamespace, httpRouteName, "test_")
+			registration.Spec.TargetRef.Namespace = targetNamespace
+			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
+			DeferCleanup(forceDeleteTestMCPServerRegistration, ctx, registration.Name, registration.Namespace)
+			nn := client.ObjectKeyFromObject(registration)
+			waitForMCPServerRegistrationCacheSync(ctx, nn)
+
+			reconciler := newMCPServerReconciler(newMockMCPServerConfigReaderWriter())
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(registration.Status.Conditions, "Ready")).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			route := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, types.NamespacedName{Name: httpRouteName, Namespace: "default"}, route)).To(Succeed())
+			Expect(route.Labels).To(HaveKeyWithValue("mcp.kuadrant.io/httproute", "true"))
+		},
+			Entry("in the registration namespace", "default", ""),
+			Entry("in another namespace", "kube-system", "default"),
+		)
 
 		It("should add finalizer on first reconcile", func() {
 			mcpsr := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "test_")
@@ -1028,9 +1052,11 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 
 			waitForMCPServerRegistrationFinalizer(ctx, mcpsrNamespacedName)
 
-			_, _ = reconciler.Reconcile(ctx, reconcile.Request{
+			result, err := reconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: mcpsrNamespacedName,
 			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
 
 			Eventually(func(g Gomega) {
 				updated := &mcpv1.MCPServerRegistration{}
@@ -1038,6 +1064,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 				cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
 				g.Expect(cond).NotTo(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("NotReady"))
 			}, testTimeout, testRetryInterval).Should(Succeed())
 		})
 	})

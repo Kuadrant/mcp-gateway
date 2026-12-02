@@ -83,6 +83,7 @@ const (
 	// guardrailsUnresolvedRequeueTime polls for the gateway config write, which
 	// may land without an MCPGatewayExtension change event
 	guardrailsUnresolvedRequeueTime = 10 * time.Second
+	missingHTTPRouteRequeueTime     = 30 * time.Second
 )
 
 var errGatewayGuardrailsUnresolved = errors.New("guardrails configuration not yet resolved")
@@ -187,6 +188,9 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
+		}
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: missingHTTPRouteRequeueTime}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("reconcile failed %w", err)
 	}
@@ -494,11 +498,11 @@ func (r *MCPReconciler) findValidGatewaysForMCPServer(ctx context.Context, targe
 }
 
 func (r *MCPReconciler) getTargetHTTPRoute(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration) (*gatewayv1.HTTPRoute, error) {
-	namespaceName := types.NamespacedName{Namespace: mcpsr.Namespace, Name: mcpsr.Spec.TargetRef.Name}
+	namespaceName := types.NamespacedName{Namespace: targetRouteNamespace(mcpsr), Name: mcpsr.Spec.TargetRef.Name}
 	logger := logf.FromContext(ctx).WithValues("method", "getTargetHTTPRoute")
 	logger.V(1).Info("httproute target ", "namespacename ", namespaceName)
 	targetRoute := &gatewayv1.HTTPRoute{}
-	if err := r.Get(ctx, namespaceName, targetRoute); err != nil {
+	if err := getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, namespaceName, targetRoute, labelHTTPRoute, labelHTTPRouteValue); err != nil {
 		return nil, fmt.Errorf("failed to get targeted httproute %w", err)
 	}
 	return targetRoute, nil
@@ -988,11 +992,11 @@ func (r *MCPReconciler) updateHTTPRouteStatus(ctx context.Context, mcpsr *mcpv1.
 	}
 
 	httpRoute := &gatewayv1.HTTPRoute{}
-	err := r.Get(ctx, types.NamespacedName{
+	key := types.NamespacedName{
 		Name:      targetRef.Name,
 		Namespace: targetRouteNamespace(mcpsr),
-	}, httpRoute)
-	if err != nil {
+	}
+	if err := getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, key, httpRoute, labelHTTPRoute, labelHTTPRouteValue); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
