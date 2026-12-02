@@ -27,6 +27,8 @@ const (
 	brokerRouterName     = "mcp-gateway"
 	gatewayHTTPRouteName = "mcp-gateway-route"
 	tokensHTTPRouteName  = "mcp-gateway-tokens-route" //nolint:gosec // not a credential
+	labelHTTPRoute       = "mcp.kuadrant.io/httproute"
+	labelHTTPRouteValue  = "true"
 
 	// DefaultBrokerRouterImage is the default image for the broker-router deployment
 	DefaultBrokerRouterImage = "ghcr.io/kuadrant/mcp-gateway:latest"
@@ -581,7 +583,7 @@ func (r *MCPGatewayExtensionReconciler) reconcileBrokerRouter(ctx context.Contex
 		}
 
 		existingHTTPRoute := &gatewayv1.HTTPRoute{}
-		if err := r.Get(ctx, client.ObjectKeyFromObject(httpRoute), existingHTTPRoute); err != nil {
+		if err := getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, client.ObjectKeyFromObject(httpRoute), existingHTTPRoute, labelHTTPRoute, labelHTTPRouteValue); err != nil {
 			if apierrors.IsNotFound(err) {
 				r.log.Info("creating gateway httproute", "namespace", mcpExt.Namespace)
 				if err := r.Create(ctx, httpRoute); err != nil {
@@ -783,6 +785,7 @@ func mergeVolumeMounts(desired, existing []corev1.VolumeMount) []corev1.VolumeMo
 
 func (r *MCPGatewayExtensionReconciler) buildGatewayHTTPRoute(mcpExt *mcpv1.MCPGatewayExtension, publicHost string) *gatewayv1.HTTPRoute {
 	labels := brokerRouterLabels()
+	labels[labelHTTPRoute] = labelHTTPRouteValue
 	pathType := gatewayv1.PathMatchPathPrefix
 	mcpPath := "/mcp"
 	wellKnownPath := "/.well-known/oauth-protected-resource"
@@ -906,6 +909,7 @@ func httpRouteNeedsUpdate(desired, existing *gatewayv1.HTTPRoute) (bool, string)
 
 func (r *MCPGatewayExtensionReconciler) buildTokensHTTPRoute(mcpExt *mcpv1.MCPGatewayExtension, publicHost string) *gatewayv1.HTTPRoute {
 	labels := brokerRouterLabels()
+	labels[labelHTTPRoute] = labelHTTPRouteValue
 	pathType := gatewayv1.PathMatchPathPrefix
 	tokensPath := "/tokens"
 	port := gatewayv1.PortNumber(brokerHTTPPort)
@@ -972,7 +976,7 @@ func (r *MCPGatewayExtensionReconciler) reconcileTokensHTTPRoute(ctx context.Con
 	key := client.ObjectKey{Name: tokensHTTPRouteName, Namespace: mcpExt.Namespace}
 	existing := &gatewayv1.HTTPRoute{}
 	exists := true
-	if err := r.Get(ctx, key, existing); err != nil {
+	if err := getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, key, existing, labelHTTPRoute, labelHTTPRouteValue); err != nil {
 		if apierrors.IsNotFound(err) {
 			exists = false
 		} else {

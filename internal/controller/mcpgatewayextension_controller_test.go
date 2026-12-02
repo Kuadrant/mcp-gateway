@@ -181,6 +181,7 @@ func forceDeleteTestMCPGatewayExtension(ctx context.Context, name, namespace str
 	deleteAndWait(&corev1.Service{}, types.NamespacedName{Name: brokerRouterName, Namespace: namespace})
 	deleteAndWait(&networkingv1.NetworkPolicy{}, types.NamespacedName{Name: brokerRouterName, Namespace: namespace})
 	deleteAndWait(&gatewayv1.HTTPRoute{}, types.NamespacedName{Name: gatewayHTTPRouteName, Namespace: namespace})
+	deleteAndWait(&gatewayv1.HTTPRoute{}, types.NamespacedName{Name: tokensHTTPRouteName, Namespace: namespace})
 }
 
 // deleteTestReferenceGrant deletes a ReferenceGrant if it exists
@@ -1233,10 +1234,11 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 		})
 	})
 
-	Context("When reconciling gateway HTTPRoute", func() {
+	Context("When reconciling owned HTTPRoutes", func() {
 		const resourceName = "test-httproute-resource"
 		const gatewayName = "test-httproute-gateway"
 		const testHostname = "mcp.example.com"
+		const routeLabel = "mcp.kuadrant.io/httproute"
 
 		ctx := context.Background()
 
@@ -1249,6 +1251,7 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			Name:      gatewayHTTPRouteName,
 			Namespace: "default",
 		}
+		tokensRouteNN := types.NamespacedName{Name: tokensHTTPRouteName, Namespace: "default"}
 
 		BeforeEach(func() {
 			// ensure no stale HTTPRoute from previous tests
@@ -1264,6 +1267,7 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			gw := createTestGateway(gatewayName, "default", testHostname)
 			Expect(testK8sClient.Create(ctx, gw)).To(Succeed())
 			ext := createTestMCPGatewayExtension(resourceName, "default", gatewayName, "default")
+			ext.Spec.URLElicitation = mcpv1.URLElicitationEnabled
 			Expect(testK8sClient.Create(ctx, ext)).To(Succeed())
 		})
 
@@ -1272,7 +1276,7 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			deleteTestGateway(ctx, gatewayName, "default")
 		})
 
-		It("should create HTTPRoute with correct spec", func() {
+		It("should create labeled gateway and tokens HTTPRoutes with the correct gateway route spec", func() {
 			reconciler := newTestReconciler()
 			waitForCacheSync(ctx, mcpExtNamespacedName)
 
@@ -1288,6 +1292,10 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			// verify HTTPRoute details
 			httpRoute := &gatewayv1.HTTPRoute{}
 			Expect(testK8sClient.Get(ctx, httpRouteNN, httpRoute)).To(Succeed())
+			Expect(httpRoute.Labels).To(HaveKeyWithValue(routeLabel, "true"))
+			tokensRoute := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, tokensRouteNN, tokensRoute)).To(Succeed())
+			Expect(tokensRoute.Labels).To(HaveKeyWithValue(routeLabel, "true"))
 
 			// verify hostname
 			Expect(httpRoute.Spec.Hostnames).To(HaveLen(1))
@@ -1305,6 +1313,35 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			Expect(httpRoute.OwnerReferences).To(HaveLen(1))
 			Expect(httpRoute.OwnerReferences[0].UID).To(Equal(mcpExt.UID))
 		})
+
+		DescribeTable("should restore the HTTPRoute label without changing the spec", func(key types.NamespacedName) {
+			reconciler := newTestReconciler()
+			request := reconcile.Request{NamespacedName: mcpExtNamespacedName}
+			waitForCacheSync(ctx, mcpExtNamespacedName)
+
+			route := &gatewayv1.HTTPRoute{}
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, key, route)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			spec, uid := route.Spec.DeepCopy(), route.UID
+			delete(route.Labels, routeLabel)
+			Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, key, route)).To(Succeed())
+				g.Expect(route.Labels).To(HaveKeyWithValue(routeLabel, "true"))
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			Expect(route.Spec).To(Equal(*spec))
+			Expect(route.UID).To(Equal(uid))
+		},
+			Entry("gateway", httpRouteNN),
+			Entry("tokens", tokensRouteNN),
+		)
 
 		It("should not create HTTPRoute when disabled by spec", func() {
 			// set HTTPRouteManagement to Disabled before reconciling
