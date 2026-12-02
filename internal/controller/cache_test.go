@@ -4,12 +4,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	istionetv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
+
+func TestCacheOptionsWithoutIstio(t *testing.T) {
+	for obj := range CacheOptions(false).ByObject {
+		require.IsNotType(t, &istionetv1alpha3.EnvoyFilter{}, obj)
+	}
+}
 
 func TestGetResourceWithLabel_CacheHit(t *testing.T) {
 	const labelKey = "example.com/cache"

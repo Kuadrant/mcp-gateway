@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	istionetv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
@@ -16,9 +17,9 @@ import (
 )
 
 // CacheOptions returns the cache configuration for the controller manager.
-func CacheOptions() cache.Options {
+func CacheOptions(envoyFilterInstalled bool) cache.Options {
 	managedBy := labels.SelectorFromSet(labels.Set{labelManagedBy: labelManagedByValue})
-	return cache.Options{
+	options := cache.Options{
 		ByObject: map[client.Object]cache.ByObject{
 			&appsv1.Deployment{}:        {Label: managedBy},
 			&corev1.Service{}:           {Label: managedBy},
@@ -34,6 +35,10 @@ func CacheOptions() cache.Options {
 			},
 		},
 	}
+	if envoyFilterInstalled {
+		options.ByObject[&istionetv1alpha3.EnvoyFilter{}] = cache.ByObject{Label: managedBy}
+	}
+	return options
 }
 
 func getResourceWithLabel(ctx context.Context, cachedClient client.Client, liveReader client.Reader, key client.ObjectKey, obj client.Object, labelKey, labelValue string) error {

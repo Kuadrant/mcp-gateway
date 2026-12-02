@@ -31,6 +31,7 @@ import (
 	istionetv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -75,12 +76,21 @@ func main() {
 	slogger.Info("Controller starting (health: :8081, metrics: :8082)...")
 	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancel()
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	kubeConfig := ctrl.GetConfigOrDie()
+	discoveryClient, err := discovery.NewDiscoveryClientForConfig(kubeConfig)
+	if err != nil {
+		panic("unable to create Kubernetes discovery client: " + err.Error())
+	}
+	envoyFilterInstalled, err := controller.EnvoyFilterAvailable(discoveryClient)
+	if err != nil {
+		panic("unable to start manager : " + err.Error())
+	}
+	mgr, err := ctrl.NewManager(kubeConfig, ctrl.Options{
 		Scheme:                 scheme.Scheme,
 		Metrics:                metricsserver.Options{BindAddress: ":8082"},
 		LeaderElection:         false,
 		HealthProbeBindAddress: ":8081",
-		Cache:                  controller.CacheOptions(),
+		Cache:                  controller.CacheOptions(envoyFilterInstalled),
 	})
 	if err != nil {
 		panic("unable to start manager : " + err.Error())
@@ -127,7 +137,7 @@ func main() {
 		BrokerRouterImage:     brokerRouterImage,
 		BrokerRouterLogLevel:  brokerRouterLogLevel,
 		Shutdown:              cancel,
-	}).SetupWithManager(ctx, mgr); err != nil {
+	}).SetupWithManager(ctx, mgr, envoyFilterInstalled); err != nil {
 		panic("unable to start manager : " + err.Error())
 	}
 

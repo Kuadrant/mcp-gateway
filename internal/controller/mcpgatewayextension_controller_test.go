@@ -981,6 +981,10 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			Name:      resourceName,
 			Namespace: "default",
 		}
+		filterKey := types.NamespacedName{Name: "mcp-ext-proc-default-gateway", Namespace: gatewayNamespace}
+		request := reconcile.Request{NamespacedName: mcpExtNamespacedName}
+		var reconciler *MCPGatewayExtensionReconciler
+		var envoyFilter *istionetv1alpha3.EnvoyFilter
 
 		BeforeEach(func() {
 			createTestNamespace(ctx, gatewayNamespace)
@@ -990,6 +994,30 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			Expect(testK8sClient.Create(ctx, refGrant)).To(Succeed())
 			ext := createTestMCPGatewayExtension(resourceName, "default", gatewayName, gatewayNamespace)
 			Expect(testK8sClient.Create(ctx, ext)).To(Succeed())
+			reconciler = newTestReconciler()
+			waitForCacheSync(ctx, mcpExtNamespacedName)
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{
+					Name:      brokerRouterName,
+					Namespace: "default",
+				}, &appsv1.Deployment{})).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			setDeploymentStatus(ctx, "default", 1, 1)
+			setGatewayListenerStatus(ctx, gatewayName, gatewayNamespace, "http")
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, ext)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(ext.Status.Conditions, mcpv1.ConditionTypeReady)).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			envoyFilter = &istionetv1alpha3.EnvoyFilter{}
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, filterKey, envoyFilter)
+			}, testTimeout, testRetryInterval).Should(Succeed())
 		})
 
 		AfterEach(func() {
@@ -1006,110 +1034,50 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 		})
 
 		It("should create EnvoyFilter in the Gateway namespace", func() {
-			reconciler := newTestReconciler()
-			waitForCacheSync(ctx, mcpExtNamespacedName)
-
-			// reconcile until deployment is created
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpExtNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-				// check if deployment exists
-				deployment := &appsv1.Deployment{}
-				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{
-					Name:      brokerRouterName,
-					Namespace: "default",
-				}, deployment)).To(Succeed())
-			}, testTimeout, testRetryInterval).Should(Succeed())
-
-			// simulate deployment readiness
-			setDeploymentStatus(ctx, "default", 1, 1)
-
-			// reconcile again to create EnvoyFilter
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpExtNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-			}, testTimeout, testRetryInterval).Should(Succeed())
-
-			// verify EnvoyFilter was created in gateway namespace
-			expectedEnvoyFilterName := fmt.Sprintf("mcp-ext-proc-%s-gateway", "default")
-			Eventually(func(g Gomega) {
-				envoyFilter := &istionetv1alpha3.EnvoyFilter{}
-				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{
-					Name:      expectedEnvoyFilterName,
-					Namespace: gatewayNamespace,
-				}, envoyFilter)).To(Succeed())
-				g.Expect(envoyFilter.Labels[labelManagedBy]).To(Equal(labelManagedByValue))
-				g.Expect(envoyFilter.Labels["mcp.kuadrant.io/extension-name"]).To(Equal(resourceName))
-				g.Expect(envoyFilter.Labels["mcp.kuadrant.io/extension-namespace"]).To(Equal("default"))
-			}, testTimeout, testRetryInterval).Should(Succeed())
+			Expect(envoyFilter.Labels[labelManagedBy]).To(Equal(labelManagedByValue))
+			Expect(envoyFilter.Labels[labelExtensionName]).To(Equal(resourceName))
+			Expect(envoyFilter.Labels[labelExtensionNamespace]).To(Equal("default"))
 		})
 
-		It("should delete EnvoyFilter when MCPGatewayExtension is deleted", func() {
-			reconciler := newTestReconciler()
-			waitForCacheSync(ctx, mcpExtNamespacedName)
+		Context("when the EnvoyFilter loses its managed-by label", func() {
+			BeforeEach(func() {
+				delete(envoyFilter.Labels, labelManagedBy)
+				Expect(testK8sClient.Update(ctx, envoyFilter)).To(Succeed())
+				Eventually(func() error {
+					return testIndexedClient.Get(ctx, filterKey, &istionetv1alpha3.EnvoyFilter{})
+				}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
+			})
 
-			// reconcile until deployment is created
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpExtNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-				// check if deployment exists
-				deployment := &appsv1.Deployment{}
-				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{
-					Name:      brokerRouterName,
-					Namespace: "default",
-				}, deployment)).To(Succeed())
-			}, testTimeout, testRetryInterval).Should(Succeed())
+			It("should restore the label without interrupting readiness", func() {
+				uid, generation := envoyFilter.UID, envoyFilter.Generation
+				result, err := reconciler.Reconcile(ctx, request)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(reconcile.Result{}))
 
-			// simulate deployment readiness
-			setDeploymentStatus(ctx, "default", 1, 1)
+				Expect(testK8sClient.Get(ctx, filterKey, envoyFilter)).To(Succeed())
+				Expect(envoyFilter.Labels).To(HaveKeyWithValue(labelManagedBy, labelManagedByValue))
+				Expect(envoyFilter.UID).To(Equal(uid))
+				Expect(envoyFilter.Generation).To(Equal(generation))
+				ext := &mcpv1.MCPGatewayExtension{}
+				Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, ext)).To(Succeed())
+				Expect(meta.IsStatusConditionTrue(ext.Status.Conditions, mcpv1.ConditionTypeReady)).To(BeTrue())
+			})
 
-			// reconcile to create EnvoyFilter
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpExtNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-			}, testTimeout, testRetryInterval).Should(Succeed())
+			It("should delete the unlabeled EnvoyFilter when the extension is deleted", func() {
+				ext := &mcpv1.MCPGatewayExtension{}
+				Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, ext)).To(Succeed())
+				Expect(testK8sClient.Delete(ctx, ext)).To(Succeed())
 
-			// verify EnvoyFilter exists
-			expectedEnvoyFilterName := fmt.Sprintf("mcp-ext-proc-%s-gateway", "default")
-			Eventually(func(g Gomega) {
-				envoyFilter := &istionetv1alpha3.EnvoyFilter{}
-				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{
-					Name:      expectedEnvoyFilterName,
-					Namespace: gatewayNamespace,
-				}, envoyFilter)).To(Succeed())
-			}, testTimeout, testRetryInterval).Should(Succeed())
-
-			// trigger deletion
-			resource := &mcpv1.MCPGatewayExtension{}
-			Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, resource)).To(Succeed())
-			Expect(testK8sClient.Delete(ctx, resource)).To(Succeed())
-
-			// wait for cache to see deletion timestamp
-			Eventually(func(g Gomega) {
-				cached := &mcpv1.MCPGatewayExtension{}
-				err := testIndexedClient.Get(ctx, mcpExtNamespacedName, cached)
-				if errors.IsNotFound(err) {
-					return
-				}
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cached.DeletionTimestamp).NotTo(BeNil())
-			}, testTimeout, testRetryInterval).Should(Succeed())
-
-			// reconcile to handle deletion (retry in case of conflict)
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpExtNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-			}, testTimeout, testRetryInterval).Should(Succeed())
-
-			// verify EnvoyFilter was deleted
-			Eventually(func(g Gomega) {
-				envoyFilter := &istionetv1alpha3.EnvoyFilter{}
-				err := testK8sClient.Get(ctx, types.NamespacedName{
-					Name:      expectedEnvoyFilterName,
-					Namespace: gatewayNamespace,
-				}, envoyFilter)
-				g.Expect(errors.IsNotFound(err)).To(BeTrue())
-			}, testTimeout, testRetryInterval).Should(Succeed())
+				Eventually(func(g Gomega) {
+					g.Expect(testIndexedClient.Get(ctx, mcpExtNamespacedName, ext)).To(Succeed())
+					g.Expect(ext.DeletionTimestamp.IsZero()).To(BeFalse())
+				}, testTimeout, testRetryInterval).Should(Succeed())
+				Eventually(func() error {
+					_, err := reconciler.Reconcile(ctx, request)
+					return err
+				}, testTimeout, testRetryInterval).Should(Succeed())
+				Expect(testK8sClient.Get(ctx, filterKey, envoyFilter)).To(MatchError(errors.IsNotFound, "IsNotFound"))
+			})
 		})
 	})
 

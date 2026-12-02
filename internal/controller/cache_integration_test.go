@@ -5,6 +5,7 @@ package controller
 import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	istionetv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
@@ -55,6 +56,7 @@ var _ = ginkgo.DescribeTable("Controller cache membership", func(ctx ginkgo.Spec
 	}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
 	ginkgo.Entry("only caches labeled ServiceAccounts", &corev1.ServiceAccount{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
 	ginkgo.Entry("only caches labeled NetworkPolicies", &networking.NetworkPolicy{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
+	ginkgo.Entry("only caches labeled EnvoyFilters", &istionetv1alpha3.EnvoyFilter{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
 )
 
 var _ = ginkgo.It("only caches the EnvoyFilter CRD", func(ctx ginkgo.SpecContext) {
