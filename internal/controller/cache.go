@@ -44,14 +44,21 @@ func CacheOptions(envoyFilterInstalled bool) cache.Options {
 }
 
 func getResourceWithLabel(ctx context.Context, cachedClient client.Client, liveReader client.Reader, key client.ObjectKey, obj client.Object, labelKey, labelValue string) error {
-	err := cachedClient.Get(ctx, key, obj)
-	if apierrors.IsNotFound(err) {
-		err = liveReader.Get(ctx, key, obj)
-	}
-	if err != nil {
+	if err := getResourceFromCacheOrAPI(ctx, cachedClient, liveReader, key, obj); err != nil {
 		return err
 	}
+	return ensureResourceLabel(ctx, cachedClient, obj, labelKey, labelValue)
+}
 
+func getResourceFromCacheOrAPI(ctx context.Context, cachedReader, liveReader client.Reader, key client.ObjectKey, obj client.Object) error {
+	err := cachedReader.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) {
+		return liveReader.Get(ctx, key, obj)
+	}
+	return err
+}
+
+func ensureResourceLabel(ctx context.Context, writer client.Writer, obj client.Object, labelKey, labelValue string) error {
 	labels := obj.GetLabels()
 	if value, ok := labels[labelKey]; ok && value == labelValue {
 		return nil
@@ -61,7 +68,7 @@ func getResourceWithLabel(ctx context.Context, cachedClient client.Client, liveR
 	}
 	labels[labelKey] = labelValue
 	obj.SetLabels(labels)
-	if err := cachedClient.Update(ctx, obj); err != nil {
+	if err := writer.Update(ctx, obj); err != nil {
 		return fmt.Errorf("failed to set label %q: %w", labelKey, err)
 	}
 	return nil

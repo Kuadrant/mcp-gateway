@@ -97,9 +97,10 @@ func main() {
 	}
 
 	configReaderWriter := config.SecretReaderWriter{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Logger: slogger,
+		Client:          mgr.GetClient(),
+		DirectAPIReader: mgr.GetAPIReader(),
+		Scheme:          mgr.GetScheme(),
+		Logger:          slogger,
 	}
 
 	mcpExtFinderValidator := &controller.MCPGatewayExtensionValidator{
