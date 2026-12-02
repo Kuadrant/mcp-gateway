@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 var _ = ginkgo.DescribeTable("Controller cache membership", func(ctx ginkgo.SpecContext, object client.Object, labelKey, labelValue string) {
@@ -57,6 +58,9 @@ var _ = ginkgo.DescribeTable("Controller cache membership", func(ctx ginkgo.Spec
 	ginkgo.Entry("only caches labeled ServiceAccounts", &corev1.ServiceAccount{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
 	ginkgo.Entry("only caches labeled NetworkPolicies", &networking.NetworkPolicy{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
 	ginkgo.Entry("only caches labeled EnvoyFilters", &istionetv1alpha3.EnvoyFilter{}, labelManagedBy, labelManagedByValue, ginkgo.SpecTimeout(testTimeout)),
+	ginkgo.Entry("only caches labeled HTTPRoutes", &gatewayv1.HTTPRoute{
+		Spec: gatewayv1.HTTPRouteSpec{Rules: []gatewayv1.HTTPRouteRule{{}}},
+	}, labelHTTPRoute, labelHTTPRouteValue, ginkgo.SpecTimeout(testTimeout)),
 )
 
 var _ = ginkgo.It("only caches the EnvoyFilter CRD", func(ctx ginkgo.SpecContext) {

@@ -1323,12 +1323,25 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			Eventually(func(g Gomega) {
 				_, err := reconciler.Reconcile(ctx, request)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(testK8sClient.Get(ctx, key, route)).To(Succeed())
+				g.Expect(testIndexedClient.Get(ctx, key, route)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			setDeploymentStatus(ctx, "default", 1, 1)
+			setGatewayListenerStatus(ctx, gatewayName, "default", "http")
+			extension := &mcpv1.MCPGatewayExtension{}
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, extension)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(extension.Status.Conditions, mcpv1.ConditionTypeReady)).To(BeTrue())
 			}, testTimeout, testRetryInterval).Should(Succeed())
 
 			spec, uid := route.Spec.DeepCopy(), route.UID
 			delete(route.Labels, routeLabel)
 			Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, key, &gatewayv1.HTTPRoute{})
+			}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
 
 			Eventually(func(g Gomega) {
 				_, err := reconciler.Reconcile(ctx, request)
@@ -1338,6 +1351,8 @@ var _ = Describe("MCPGatewayExtension Controller", func() {
 			}, testTimeout, testRetryInterval).Should(Succeed())
 			Expect(route.Spec).To(Equal(*spec))
 			Expect(route.UID).To(Equal(uid))
+			Expect(testK8sClient.Get(ctx, mcpExtNamespacedName, extension)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(extension.Status.Conditions, mcpv1.ConditionTypeReady)).To(BeTrue())
 		},
 			Entry("gateway", httpRouteNN),
 			Entry("tokens", tokensRouteNN),

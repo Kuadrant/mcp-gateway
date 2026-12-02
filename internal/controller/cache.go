@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 // CacheOptions returns the cache configuration for the controller manager.
@@ -25,6 +26,7 @@ func CacheOptions(envoyFilterInstalled bool) cache.Options {
 			&corev1.Service{}:           {Label: managedBy},
 			&corev1.ServiceAccount{}:    {Label: managedBy},
 			&networking.NetworkPolicy{}: {Label: managedBy},
+			&gatewayv1.HTTPRoute{}:      {Label: labels.SelectorFromSet(labels.Set{labelHTTPRoute: labelHTTPRouteValue})},
 			&apiextensions.CustomResourceDefinition{}: {
 				Field: fields.OneTermEqualSelector("metadata.name", envoyFilterCRDName),
 			},
