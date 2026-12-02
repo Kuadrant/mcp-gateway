@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"context"
+	"fmt"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -30,4 +34,28 @@ func CacheOptions() cache.Options {
 			},
 		},
 	}
+}
+
+func getResourceWithLabel(ctx context.Context, cachedClient client.Client, liveReader client.Reader, key client.ObjectKey, obj client.Object, labelKey, labelValue string) error {
+	err := cachedClient.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) {
+		err = liveReader.Get(ctx, key, obj)
+	}
+	if err != nil {
+		return err
+	}
+
+	labels := obj.GetLabels()
+	if value, ok := labels[labelKey]; ok && value == labelValue {
+		return nil
+	}
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	labels[labelKey] = labelValue
+	obj.SetLabels(labels)
+	if err := cachedClient.Update(ctx, obj); err != nil {
+		return fmt.Errorf("failed to set label %q: %w", labelKey, err)
+	}
+	return nil
 }
