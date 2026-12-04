@@ -66,18 +66,25 @@ func ValidateTool(tool mcp.Tool) InvalidToolInfo {
 		validateProperties(&info, "inputSchema", properties)
 	}
 
-	// the SDK hosts any JSON object output schema whatever its root type;
-	// legacy clients that require exactly "object" get it stripped from
-	// tools/list (see broker stripNonObjectOutputSchemas)
-	outType, outHasType, outProps, outOk := extractSchema(tool.OutputSchema)
+	info.Errors = append(info.Errors, ValidateOutputSchema(tool.OutputSchema)...)
+
+	return info
+}
+
+// ValidateOutputSchema returns the validation errors for a tool outputSchema.
+// the SDK hosts any JSON object output schema whatever its root type;
+// legacy clients that require exactly "object" get it stripped from
+// tools/list (see broker stripNonObjectOutputSchemas)
+func ValidateOutputSchema(schema any) []string {
+	info := InvalidToolInfo{}
+	outType, outHasType, outProps, outOk := extractSchema(schema)
 	if outOk && outHasType {
 		if problem := checkType(outType); problem != "" {
 			info.Errors = append(info.Errors, "outputSchema.type "+problem)
 		}
 	}
 	validateProperties(&info, "outputSchema", outProps)
-
-	return info
+	return info.Errors
 }
 
 func validateProperties(info *InvalidToolInfo, prefix string, properties map[string]any) {
