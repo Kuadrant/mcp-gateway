@@ -11,7 +11,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 )
 
@@ -25,9 +27,10 @@ func newTestSecretReaderWriter(t *testing.T) *SecretReaderWriter {
 		Build()
 	logger := slog.New(slog.DiscardHandler)
 	return &SecretReaderWriter{
-		Client: fakeClient,
-		Scheme: scheme,
-		Logger: logger,
+		Client:          fakeClient,
+		DirectAPIReader: fakeClient,
+		Scheme:          scheme,
+		Logger:          logger,
 	}
 }
 
@@ -222,6 +225,38 @@ func TestRemoveMCPServer_RemovesFromConfig(t *testing.T) {
 	}
 	if config.Servers[0].Name != "server2" {
 		t.Fatalf("expected server2 to remain, got '%s'", config.Servers[0].Name)
+	}
+}
+
+func TestRemoveMCPServerUsesLiveConfig(t *testing.T) {
+	srw := newTestSecretReaderWriter(t)
+	ctx := t.Context()
+	key := types.NamespacedName{Namespace: "test-ns", Name: "mcp-gateway-config"}
+	server := MCPServer{Name: "test-server", URL: "http://s1.local/mcp"}
+	if err := srw.UpsertMCPServer(ctx, server, key); err != nil {
+		t.Fatalf("UpsertMCPServer failed: %v", err)
+	}
+
+	live := srw.Client.(client.WithWatch)
+	srw.Client = interceptor.NewClient(live, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return nil
+		},
+	})
+	if err := srw.RemoveMCPServer(ctx, server.Name); err != nil {
+		t.Fatalf("RemoveMCPServer failed: %v", err)
+	}
+
+	secret := &corev1.Secret{}
+	if err := live.Get(ctx, key, secret); err != nil {
+		t.Fatalf("failed to get secret: %v", err)
+	}
+	var cfg BrokerConfig
+	if err := yaml.Unmarshal([]byte(secret.StringData[configFileName]), &cfg); err != nil {
+		t.Fatalf("failed to unmarshal config: %v", err)
+	}
+	if len(cfg.Servers) != 0 {
+		t.Fatalf("expected config withdrawal with a stale cache, got %d servers", len(cfg.Servers))
 	}
 }
 

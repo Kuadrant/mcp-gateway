@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
 	"github.com/Kuadrant/mcp-gateway/internal/config"
@@ -317,7 +318,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 
 		BeforeEach(func() {
 			// create gateway
-			gw := createTestGateway(gatewayName, "default")
+			gw := createTestGateway(gatewayName, "default", "test.mcp.local")
 			Expect(testK8sClient.Create(ctx, gw)).To(Succeed())
 
 			// create service
@@ -354,6 +355,103 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			deleteTestHTTPRoute(ctx, httpRouteName, "default")
 			deleteTestService(ctx, serviceName, "default")
 			deleteTestGateway(ctx, gatewayName, "default")
+		})
+
+		It("should label the target HTTPRoute and become Ready in the same namespace", func() {
+			registration := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "test_")
+			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
+			nn := client.ObjectKeyFromObject(registration)
+			waitForMCPServerRegistrationCacheSync(ctx, nn)
+
+			reconciler := newMCPServerReconciler(newMockMCPServerConfigReaderWriter())
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(registration.Status.Conditions, "Ready")).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			route := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, types.NamespacedName{Name: httpRouteName, Namespace: "default"}, route)).To(Succeed())
+			Expect(route.Labels).To(HaveKeyWithValue("mcp.kuadrant.io/httproute", "true"))
+		})
+
+		It("should publish a cross-namespace route with consent and withdraw it when the grant is revoked", func() {
+			registration := createTestMCPServerRegistration(resourceName, "kube-system", httpRouteName, "test_")
+			registration.Spec.TargetRef.Namespace = "default"
+			registration.Finalizers = []string{mcpGatewayFinalizer}
+			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
+			DeferCleanup(forceDeleteTestMCPServerRegistration, ctx, registration.Name, registration.Namespace)
+			nn := client.ObjectKeyFromObject(registration)
+			waitForMCPServerRegistrationCacheSync(ctx, nn)
+
+			grant := &gatewayv1beta1.ReferenceGrant{
+				ObjectMeta: metav1.ObjectMeta{Name: "allow-registration", Namespace: "default"},
+				Spec: gatewayv1beta1.ReferenceGrantSpec{
+					From: []gatewayv1beta1.ReferenceGrantFrom{{
+						Group: gatewayv1.Group(mcpv1.GroupVersion.Group), Kind: "MCPServerRegistration", Namespace: "kube-system",
+					}},
+					To: []gatewayv1beta1.ReferenceGrantTo{{
+						Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: ptr.To(gatewayv1.ObjectName("other-route")),
+					}},
+				},
+			}
+			Expect(testK8sClient.Create(ctx, grant)).To(Succeed())
+			DeferCleanup(func() error {
+				return client.IgnoreNotFound(testK8sClient.Delete(ctx, grant))
+			})
+			grantKey := client.ObjectKeyFromObject(grant)
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, grantKey, &gatewayv1beta1.ReferenceGrant{})
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			configWriter := newMockMCPServerConfigReaderWriter()
+			reconciler := newMCPServerReconciler(configWriter)
+			routeKey := types.NamespacedName{Name: httpRouteName, Namespace: "default"}
+			route := &gatewayv1.HTTPRoute{}
+			request := reconcile.Request{NamespacedName: nn}
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+			Expect(meta.IsStatusConditionPresentAndEqual(registration.Status.Conditions, "Ready", metav1.ConditionFalse)).To(BeTrue())
+			Expect(meta.FindStatusCondition(registration.Status.Conditions, "Ready").Reason).To(Equal(mcpv1.ConditionReasonRefGrantRequired))
+			Expect(configWriter.upsertedServers).To(BeEmpty())
+			Expect(testK8sClient.Get(ctx, routeKey, route)).To(Succeed())
+			Expect(route.Labels).NotTo(HaveKey(labelHTTPRoute))
+
+			grant.Spec.To[0].Name = ptr.To(gatewayv1.ObjectName(httpRouteName))
+			Expect(testK8sClient.Update(ctx, grant)).To(Succeed())
+			Expect(reconciler.findMCPServerRegistrationsForReferenceGrant(ctx, grant)).To(Equal([]reconcile.Request{request}))
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(registration.Status.Conditions, "Ready")).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			Expect(configWriter.upsertedServers).To(HaveKey("default/" + mcpServerName(registration)))
+			Eventually(func(g Gomega) {
+				g.Expect(testK8sClient.Get(ctx, routeKey, route)).To(Succeed())
+				g.Expect(route.Labels).To(HaveKeyWithValue(labelHTTPRoute, labelHTTPRouteValue))
+				g.Expect(route.Status.Parents).To(ContainElement(HaveField("ControllerName", MCPControllerName)))
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			configWriter.removedServers = nil
+			Expect(testK8sClient.Delete(ctx, grant)).To(Succeed())
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, grantKey, &gatewayv1beta1.ReferenceGrant{})
+			}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
+			requests := reconciler.findMCPServerRegistrationsForReferenceGrant(ctx, grant)
+			Expect(requests).To(Equal([]reconcile.Request{request}))
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, requests[0])
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+				g.Expect(meta.IsStatusConditionPresentAndEqual(registration.Status.Conditions, "Ready", metav1.ConditionFalse)).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			Expect(configWriter.removedServers).To(ContainElement(mcpServerName(registration)))
+			unchanged := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, routeKey, unchanged)).To(Succeed())
+			Expect(unchanged.ResourceVersion).To(Equal(route.ResourceVersion))
 		})
 
 		It("should add finalizer on first reconcile", func() {
@@ -446,6 +544,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			Expect(testK8sClient.Create(ctx, createTestGateway(gatewayName, "default"))).To(Succeed())
 			Expect(testK8sClient.Create(ctx, createTestService(serviceName, "default", 8080))).To(Succeed())
 			route := createTestHTTPRoute(httpRouteName, "default", "test.example.com", serviceName, 8080, gatewayName, "default")
+			route.Labels = map[string]string{labelHTTPRoute: labelHTTPRouteValue}
 			Expect(testK8sClient.Create(ctx, route)).To(Succeed())
 			Expect(setHTTPRouteAcceptedStatus(ctx, route, gatewayName, "default")).To(Succeed())
 			gatewayParent = *route.Status.Parents[0].DeepCopy()
@@ -690,15 +789,15 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			Entry("retains the finalizer and returns a non-conflict error without retrying", false),
 		)
 
-		It("should persist an empty parents array when deleting the sole legacy orphan", func() {
+		It("should persist an empty parents array when deleting the sole legacy orphan on an uncached HTTPRoute", func() {
 			route := &gatewayv1.HTTPRoute{}
 			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
 			Expect(setHTTPRouteParentStatuses(ctx, route, []gatewayv1.RouteParentStatus{kuadrantParent})).To(Succeed())
-			Eventually(func(g Gomega) {
-				cached := &gatewayv1.HTTPRoute{}
-				g.Expect(testIndexedClient.Get(ctx, routeNN, cached)).To(Succeed())
-				g.Expect(cached.ResourceVersion).To(Equal(route.ResourceVersion))
-			}, testTimeout, testRetryInterval).Should(Succeed())
+			delete(route.Labels, labelHTTPRoute)
+			Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, routeNN, &gatewayv1.HTTPRoute{})
+			}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
 			registration := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "owner_")
 			registration.Finalizers = []string{mcpGatewayFinalizer}
 			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
@@ -860,16 +959,42 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 
 		It("should remove its parent when its MCPGatewayExtension is removed", func() {
 			reconcileRegistration(resourceName, "owner_")
+			extension := &mcpv1.MCPGatewayExtension{}
+			Expect(testK8sClient.Get(ctx, types.NamespacedName{Name: extName, Namespace: "default"}, extension)).To(Succeed())
 			forceDeleteTestMCPGatewayExtension(ctx, extName, "default")
 
 			nn := types.NamespacedName{Name: resourceName, Namespace: "default"}
+			requests := reconciler.findMCPServerRegistrationsForMCPGatewayExtension(ctx, extension)
+			Expect(requests).To(Equal([]reconcile.Request{{NamespacedName: nn}}))
 			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+				_, err := reconciler.Reconcile(ctx, requests[0])
 				g.Expect(err).NotTo(HaveOccurred())
 				route := &gatewayv1.HTTPRoute{}
 				g.Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
 				g.Expect(route.Status.Parents).To(Equal([]gatewayv1.RouteParentStatus{gatewayParent}))
 			}, testTimeout, testRetryInterval).Should(Succeed())
+		})
+
+		It("should restore the HTTPRoute label and keep the registration Ready", func() {
+			reconcileRegistration(resourceName, "owner_")
+			nn := types.NamespacedName{Name: resourceName, Namespace: "default"}
+			route := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			parents := route.DeepCopy().Status.Parents
+			delete(route.Labels, labelHTTPRoute)
+			Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, routeNN, &gatewayv1.HTTPRoute{})
+			}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			Expect(route.Labels).To(HaveKeyWithValue(labelHTTPRoute, labelHTTPRouteValue))
+			Expect(route.Status.Parents).To(Equal(parents))
+			registration := &mcpv1.MCPServerRegistration{}
+			Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(registration.Status.Conditions, "Ready")).To(BeTrue())
 		})
 
 		It("should keep the MCP parent stable while a sibling with a conflicting prefix reconciles", func() {
@@ -915,6 +1040,75 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			updated := &gatewayv1.HTTPRoute{}
 			Expect(testK8sClient.Get(ctx, routeNN, updated)).To(Succeed())
 			Expect(updated.ResourceVersion).To(Equal(route.ResourceVersion))
+		})
+
+		removeRouteLabel := func() *gatewayv1.HTTPRoute {
+			route := &gatewayv1.HTTPRoute{}
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			delete(route.Labels, labelHTTPRoute)
+			Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+			Eventually(func() error {
+				return testIndexedClient.Get(ctx, routeNN, &gatewayv1.HTTPRoute{})
+			}, testTimeout, testRetryInterval).Should(MatchError(errors.IsNotFound, "IsNotFound"))
+			return route
+		}
+
+		failHTTPRouteUpdate := func(updateErr error, once bool) {
+			apiClient, err := client.NewWithWatch(cfg, client.Options{Scheme: testK8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+				Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return testIndexedClient.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, _ client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					return testIndexedClient.List(ctx, list, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*gatewayv1.HTTPRoute); ok && updateErr != nil {
+						err := updateErr
+						if once {
+							updateErr = nil
+						}
+						return err
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+		}
+
+		It("should preserve readiness and route status on a label write conflict", func() {
+			reconcileRegistration(resourceName, "owner_")
+			route := removeRouteLabel()
+			parents := route.DeepCopy().Status.Parents
+			resource := schema.GroupResource{Group: gatewayv1.GroupName, Resource: "httproutes"}
+			failHTTPRouteUpdate(errors.NewConflict(resource, httpRouteName, fmt.Errorf("concurrent status update")), true)
+
+			nn := types.NamespacedName{Name: resourceName, Namespace: "default"}
+			result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			registration := &mcpv1.MCPServerRegistration{}
+			Expect(testK8sClient.Get(ctx, nn, registration)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(registration.Status.Conditions, "Ready")).To(BeTrue())
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			Expect(route.Status.Parents).To(Equal(parents))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			Expect(route.Labels).To(HaveKeyWithValue(labelHTTPRoute, labelHTTPRouteValue))
+		})
+
+		It("should finish deletion when a route label write is denied", func() {
+			reconcileRegistration(resourceName, "owner_")
+			route := removeRouteLabel()
+			resource := schema.GroupResource{Group: gatewayv1.GroupName, Resource: "httproutes"}
+			failHTTPRouteUpdate(errors.NewForbidden(resource, httpRouteName, fmt.Errorf("route metadata update rejected")), false)
+
+			deleteRegistration(resourceName)
+			Expect(testK8sClient.Get(ctx, routeNN, route)).To(Succeed())
+			Expect(route.Status.Parents).To(Equal([]gatewayv1.RouteParentStatus{gatewayParent}))
+			Expect(route.Labels).NotTo(HaveKey(labelHTTPRoute))
 		})
 	})
 
@@ -1012,7 +1206,27 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			forceDeleteTestMCPServerRegistration(ctx, resourceName, "default")
 		})
 
-		It("should set status to NotReady when HTTPRoute does not exist", func() {
+		It("should require a ReferenceGrant before looking up a cross-namespace HTTPRoute", func() {
+			registration := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "test_")
+			registration.Spec.TargetRef.Namespace = "kube-system"
+			registration.Finalizers = []string{mcpGatewayFinalizer}
+			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
+			waitForMCPServerRegistrationCacheSync(ctx, mcpsrNamespacedName)
+
+			configWriter := newMockMCPServerConfigReaderWriter()
+			reconciler := newMCPServerReconciler(configWriter)
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, registration)).To(Succeed())
+			condition := meta.FindStatusCondition(registration.Status.Conditions, "Ready")
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition.Reason).To(Equal(mcpv1.ConditionReasonRefGrantRequired))
+			Expect(configWriter.upsertedServers).To(BeEmpty())
+		})
+
+		It("should become Ready when the missing HTTPRoute appears", func() {
 			mcpsr := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "test_")
 			Expect(testK8sClient.Create(ctx, mcpsr)).To(Succeed())
 
@@ -1028,9 +1242,11 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 
 			waitForMCPServerRegistrationFinalizer(ctx, mcpsrNamespacedName)
 
-			_, _ = reconciler.Reconcile(ctx, reconcile.Request{
+			result, err := reconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: mcpsrNamespacedName,
 			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
 
 			Eventually(func(g Gomega) {
 				updated := &mcpv1.MCPServerRegistration{}
@@ -1038,6 +1254,29 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 				cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
 				g.Expect(cond).NotTo(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("NotReady"))
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			const gatewayName, serviceName, extensionName = "late-route-gateway", "late-route-service", "late-route-extension"
+			Expect(testK8sClient.Create(ctx, createTestGateway(gatewayName, "default"))).To(Succeed())
+			DeferCleanup(deleteTestGateway, ctx, gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, createTestService(serviceName, "default", 8080))).To(Succeed())
+			DeferCleanup(deleteTestService, ctx, serviceName, "default")
+			extension := createTestMCPGatewayExtension(extensionName, "default", gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, extension)).To(Succeed())
+			DeferCleanup(forceDeleteTestMCPGatewayExtension, ctx, extensionName, "default")
+			extension.SetReadyCondition(metav1.ConditionTrue, mcpv1.ConditionReasonSuccess, "ready")
+			Expect(testK8sClient.Status().Update(ctx, extension)).To(Succeed())
+			route := createTestHTTPRoute(httpRouteName, "default", "test.example.com", serviceName, 8080, gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, route)).To(Succeed())
+			DeferCleanup(deleteTestHTTPRoute, ctx, httpRouteName, "default")
+			Expect(setHTTPRouteAcceptedStatus(ctx, route, gatewayName, "default")).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, mcpsr)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(mcpsr.Status.Conditions, "Ready")).To(BeTrue())
 			}, testTimeout, testRetryInterval).Should(Succeed())
 		})
 	})

@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
 	"github.com/Kuadrant/mcp-gateway/internal/config"
@@ -83,9 +84,11 @@ const (
 	// guardrailsUnresolvedRequeueTime polls for the gateway config write, which
 	// may land without an MCPGatewayExtension change event
 	guardrailsUnresolvedRequeueTime = 10 * time.Second
+	missingHTTPRouteRequeueTime     = 30 * time.Second
 )
 
 var errGatewayGuardrailsUnresolved = errors.New("guardrails configuration not yet resolved")
+var errHTTPRouteReferenceGrantRequired = errors.New("cross-namespace HTTPRoute reference requires a ReferenceGrant")
 
 // ServerInfo holds server information
 type ServerInfo struct {
@@ -181,6 +184,16 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 	// get the HTTPRoute and gateway(s) this MCPServerRegistration targets
 	targetRoute, err := r.getTargetHTTPRoute(ctx, mcpsr)
 	if err != nil {
+		if errors.Is(err, errHTTPRouteReferenceGrantRequired) {
+			if err := r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr)); err != nil {
+				return ctrl.Result{}, err
+			}
+			err := r.updateStatus(ctx, mcpsr, false, mcpv1.ConditionReasonRefGrantRequired, err.Error())
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, err.Error()); err != nil {
 			if apierrors.IsConflict(err) {
 				// don't log these as they are just noise
@@ -188,7 +201,16 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
 		}
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: missingHTTPRouteRequeueTime}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("reconcile failed %w", err)
+	}
+	if err := ensureResourceLabel(ctx, r.Client, targetRoute, labelHTTPRoute, labelHTTPRouteValue); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
+		}
+		return ctrl.Result{}, err
 	}
 	logger.Info("target route found ", "mcpregistrationname", targetRoute.Name)
 
@@ -494,11 +516,20 @@ func (r *MCPReconciler) findValidGatewaysForMCPServer(ctx context.Context, targe
 }
 
 func (r *MCPReconciler) getTargetHTTPRoute(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration) (*gatewayv1.HTTPRoute, error) {
-	namespaceName := types.NamespacedName{Namespace: mcpsr.Namespace, Name: mcpsr.Spec.TargetRef.Name}
+	namespaceName := types.NamespacedName{Namespace: targetRouteNamespace(mcpsr), Name: mcpsr.Spec.TargetRef.Name}
+	if namespaceName.Namespace != mcpsr.Namespace {
+		allowed, err := r.httpRouteReferenceAllowed(ctx, mcpsr.Namespace, namespaceName)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, fmt.Errorf("%w in namespace %s", errHTTPRouteReferenceGrantRequired, namespaceName.Namespace)
+		}
+	}
 	logger := logf.FromContext(ctx).WithValues("method", "getTargetHTTPRoute")
 	logger.V(1).Info("httproute target ", "namespacename ", namespaceName)
 	targetRoute := &gatewayv1.HTTPRoute{}
-	if err := r.Get(ctx, namespaceName, targetRoute); err != nil {
+	if err := getResourceFromCacheOrAPI(ctx, r.Client, r.DirectAPIReader, namespaceName, targetRoute); err != nil {
 		return nil, fmt.Errorf("failed to get targeted httproute %w", err)
 	}
 	return targetRoute, nil
@@ -512,6 +543,27 @@ func (r *MCPReconciler) getTargetGatewaysFromParentRef(ctx context.Context, pare
 		return nil, fmt.Errorf("failed to get parent gateway for httproute: %w", err)
 	}
 	return g, nil
+}
+
+func (r *MCPReconciler) httpRouteReferenceAllowed(ctx context.Context, fromNamespace string, routeKey client.ObjectKey) (bool, error) {
+	grants := &gatewayv1beta1.ReferenceGrantList{}
+	if err := r.DirectAPIReader.List(ctx, grants, client.InNamespace(routeKey.Namespace)); err != nil {
+		return false, fmt.Errorf("failed to list HTTPRoute ReferenceGrants: %w", err)
+	}
+	for i := range grants.Items {
+		grant := &grants.Items[i]
+		if !grant.DeletionTimestamp.IsZero() || !slices.ContainsFunc(grant.Spec.From, func(from gatewayv1beta1.ReferenceGrantFrom) bool {
+			return string(from.Group) == mcpv1.GroupVersion.Group && from.Kind == "MCPServerRegistration" && string(from.Namespace) == fromNamespace
+		}) {
+			continue
+		}
+		if slices.ContainsFunc(grant.Spec.To, func(to gatewayv1beta1.ReferenceGrantTo) bool {
+			return to.Group == gatewayv1.GroupName && to.Kind == "HTTPRoute" && (to.Name == nil || string(*to.Name) == routeKey.Name)
+		}) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // resolveValidNamespaces resolves the set of MCPGatewayExtension namespaces mcpsr's
@@ -981,22 +1033,16 @@ func pruneProgrammed(e *gatewayv1.RouteParentStatus) (drop bool) {
 }
 
 func (r *MCPReconciler) updateHTTPRouteStatus(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration, mcpRefs []gatewayv1.ParentReference) error {
-	targetRef := mcpsr.Spec.TargetRef
-
-	if targetRef.Kind != "HTTPRoute" {
+	if mcpsr.Spec.TargetRef.Kind != "HTTPRoute" {
 		return nil
 	}
 
-	httpRoute := &gatewayv1.HTTPRoute{}
-	err := r.Get(ctx, types.NamespacedName{
-		Name:      targetRef.Name,
-		Namespace: targetRouteNamespace(mcpsr),
-	}, httpRoute)
+	httpRoute, err := r.getTargetHTTPRoute(ctx, mcpsr)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) || errors.Is(err, errHTTPRouteReferenceGrantRequired) {
 			return nil
 		}
-		return fmt.Errorf("failed to get HTTPRoute: %w", err)
+		return err
 	}
 
 	parents := desiredRouteParents(httpRoute.Status.Parents, httpRoute.Namespace, httpRoute.Generation, metav1.Now(), mcpRefs)
@@ -1142,6 +1188,7 @@ func (r *MCPReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) 
 			handler.EnqueueRequestsFromMapFunc(r.findMCPServerRegistrationsForHTTPRoute),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
 		).
+		Watches(&gatewayv1beta1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.findMCPServerRegistrationsForReferenceGrant)).
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findMCPServerRegistrationsForSecret),
@@ -1237,6 +1284,29 @@ func (r *MCPReconciler) findMCPServerRegistrationsForHTTPRoute(ctx context.Conte
 		})
 	}
 
+	return requests
+}
+
+func (r *MCPReconciler) findMCPServerRegistrationsForReferenceGrant(ctx context.Context, obj client.Object) []reconcile.Request {
+	grant := obj.(*gatewayv1beta1.ReferenceGrant)
+	var requests []reconcile.Request
+	for _, from := range grant.Spec.From {
+		fromNamespace := string(from.Namespace)
+		if string(from.Group) != mcpv1.GroupVersion.Group || from.Kind != "MCPServerRegistration" || fromNamespace == grant.Namespace {
+			continue
+		}
+		registrations := &mcpv1.MCPServerRegistrationList{}
+		if err := r.List(ctx, registrations, client.InNamespace(fromNamespace)); err != nil {
+			logf.FromContext(ctx).Error(err, "failed to list MCPServerRegistrations for ReferenceGrant")
+			continue
+		}
+		for i := range registrations.Items {
+			registration := &registrations.Items[i]
+			if targetRouteNamespace(registration) == grant.Namespace {
+				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(registration)})
+			}
+		}
+	}
 	return requests
 }
 

@@ -36,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -47,9 +48,10 @@ import (
 // to a Kubernetes Secret. It supports concurrent access from multiple controllers by
 // using optimistic locking with automatic retry on conflicts.
 type SecretReaderWriter struct {
-	Client client.Client
-	Scheme *runtime.Scheme
-	Logger *slog.Logger
+	Client          client.Client
+	DirectAPIReader client.Reader
+	Scheme          *runtime.Scheme
+	Logger          *slog.Logger
 }
 
 // DefaultNamespaceName is the default location for the MCP Gateway config secret.
@@ -137,6 +139,14 @@ func (srw *SecretReaderWriter) readOrCreateConfigSecret(ctx context.Context, nam
 		}
 	}
 
+	existingConfig, err := readConfigFromSecret(configSecret)
+	if err != nil {
+		return nil, nil, err
+	}
+	return existingConfig, configSecret, nil
+}
+
+func readConfigFromSecret(configSecret *corev1.Secret) (*BrokerConfig, error) {
 	if configSecret.StringData == nil {
 		configSecret.StringData = map[string]string{}
 	}
@@ -152,11 +162,11 @@ func (srw *SecretReaderWriter) readOrCreateConfigSecret(ctx context.Context, nam
 	existingConfig := &BrokerConfig{}
 	if configYAML := configSecret.StringData[configFileName]; configYAML != "" {
 		if err := yaml.Unmarshal([]byte(configYAML), existingConfig); err != nil {
-			return nil, nil, fmt.Errorf("failed to unmarshal broker config: %w", err)
+			return nil, fmt.Errorf("failed to unmarshal broker config: %w", err)
 		}
 	}
 
-	return existingConfig, configSecret, nil
+	return existingConfig, nil
 }
 
 // UpsertMCPServer updates or inserts a single MCPServer in the config secret.
@@ -213,24 +223,26 @@ func (srw *SecretReaderWriter) UpsertMCPServer(ctx context.Context, server MCPSe
 }
 
 // RemoveMCPServer removes a single MCPServer by name from all config secrets cluster-wide.
-// It finds all secrets with the "mcp.kuadrant.io/aggregated": "true" label and removes
-// the server from each. If the server doesn't exist in a secret, that secret is skipped.
+// It removes the server from the managed Secrets that hold aggregated gateway config.
 // This uses a read-modify-write pattern with automatic retry on conflict errors.
 func (srw *SecretReaderWriter) RemoveMCPServer(ctx context.Context, serverName string) error {
-	// list all aggregated config
+	// read current config so cache lag cannot skip a recently published server
 	srw.Logger.Info("SecretReaderWriter RemoveMCPServer")
 	secretList := &corev1.SecretList{}
-	if err := srw.Client.List(ctx, secretList, client.MatchingLabels{
+	selector := labels.SelectorFromSet(labels.Set{
 		"mcp.kuadrant.io/aggregated": "true",
-	}); err != nil {
+		"mcp.kuadrant.io/secret":     "true",
+	})
+	if err := srw.DirectAPIReader.List(ctx, secretList, client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return fmt.Errorf("remove mcpserver failed to list config secrets: %w", err)
 	}
 
 	var lastErr error
-	for _, secret := range secretList.Items {
-		namespaceName := types.NamespacedName{Namespace: secret.Namespace, Name: secret.Name}
+	for i := range secretList.Items {
+		backingSecret := &secretList.Items[i]
+		key := client.ObjectKeyFromObject(backingSecret)
 		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			existingConfig, backingSecret, err := srw.readOrCreateConfigSecret(ctx, namespaceName)
+			existingConfig, err := readConfigFromSecret(backingSecret)
 			if err != nil {
 				return fmt.Errorf("remove mcpserver failed to read config secret: %w", err)
 			}
@@ -251,12 +263,22 @@ func (srw *SecretReaderWriter) RemoveMCPServer(ctx context.Context, serverName s
 			}
 
 			backingSecret.StringData[configFileName] = string(updated)
-			return srw.Client.Update(ctx, backingSecret)
+			err = srw.Client.Update(ctx, backingSecret)
+			if errors.IsConflict(err) {
+				backingSecret = &corev1.Secret{}
+				if readErr := srw.DirectAPIReader.Get(ctx, key, backingSecret); readErr != nil {
+					return client.IgnoreNotFound(readErr)
+				}
+				if !selector.Matches(labels.Set(backingSecret.Labels)) {
+					return nil
+				}
+			}
+			return client.IgnoreNotFound(err)
 		})
 		if err != nil {
 			lastErr = err
 			srw.Logger.Error("failed to remove server from config secret",
-				"error", err, "serverName", serverName, "namespace", secret.Namespace)
+				"error", err, "serverName", serverName, "namespace", key.Namespace)
 		}
 	}
 

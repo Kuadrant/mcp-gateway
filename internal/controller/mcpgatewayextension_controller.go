@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -124,7 +123,6 @@ type MCPGatewayExtensionReconciler struct {
 	BrokerRouterLogLevel          string
 	Shutdown                      func()
 	envoyFilterUnavailable        atomic.Bool
-	envoyFilterDiscovery          apiResourceDiscovery
 	restartOnEnvoyFilterAvailable bool
 	supportsRuleNames             bool
 }
@@ -895,7 +893,7 @@ func (r *MCPGatewayExtensionReconciler) reconcileEnvoyFilter(ctx context.Context
 	}
 
 	existingEnvoyFilter := &istionetv1alpha3.EnvoyFilter{}
-	err = r.Get(ctx, client.ObjectKeyFromObject(envoyFilter), existingEnvoyFilter)
+	err = getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, client.ObjectKeyFromObject(envoyFilter), existingEnvoyFilter, labelManagedBy, labelManagedByValue)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.log.Info("creating envoy filter", "namespace", envoyFilter.Namespace, "name", envoyFilter.Name)
@@ -950,12 +948,8 @@ func managedLabelsDiff(existing, desired map[string]string) string {
 
 func (r *MCPGatewayExtensionReconciler) deleteEnvoyFilter(ctx context.Context, mcpExt *mcpv1.MCPGatewayExtension) error {
 	name, namespace := envoyFilterNameAndNamespace(mcpExt)
-	envoyFilter := &istionetv1alpha3.EnvoyFilter{}
-	if err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, envoyFilter); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to get envoy filter for cleanup: %w", err)
+	envoyFilter := &istionetv1alpha3.EnvoyFilter{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 	}
 
 	r.log.Info("deleting envoy filter", "namespace", namespace, "name", name)
@@ -993,7 +987,7 @@ func (r *MCPGatewayExtensionReconciler) enqueueMCPGatewayExtForEnvoyFilter(_ con
 }
 
 // SetupWithManager sets up the controller.
-func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
+func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, envoyFilterInstalled bool) error {
 	r.log = slog.New(logr.ToSlogHandler(mgr.GetLogger()))
 	r.supportsRuleNames = supportsHTTPRouteRuleNames(ctx, mgr.GetAPIReader(), r.log)
 	if err := setupIndexExtensionToGateway(ctx, mgr.GetFieldIndexer()); err != nil {
@@ -1004,15 +998,8 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 		return fmt.Errorf("failed to setup manager %w", err)
 	}
 
-	istioDiscovery, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
-	if err != nil {
-		return fmt.Errorf("failed to create Kubernetes discovery client: %w", err)
-	}
-	r.envoyFilterDiscovery = istioDiscovery
-	if err := r.refreshEnvoyFilterAvailability(); err != nil {
-		return err
-	}
-	if r.envoyFilterUnavailable.Load() {
+	r.envoyFilterUnavailable.Store(!envoyFilterInstalled)
+	if !envoyFilterInstalled {
 		if r.Shutdown == nil {
 			return fmt.Errorf("controller shutdown callback is required when the EnvoyFilter CRD is unavailable")
 		}
@@ -1073,7 +1060,7 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 	}
 	controller = controller.WatchesRawSource(source.TypedKind(mgr.GetCache(), &apiextensionsv1.CustomResourceDefinition{}, crdHandler, crdPredicate))
 
-	if !r.envoyFilterUnavailable.Load() {
+	if envoyFilterInstalled {
 		// enqueue when envoy filter changes (cross-namespace, so we use Watches instead of Owns)
 		controller = controller.Watches(&istionetv1alpha3.EnvoyFilter{}, handler.EnqueueRequestsFromMapFunc(r.enqueueMCPGatewayExtForEnvoyFilter))
 	}
