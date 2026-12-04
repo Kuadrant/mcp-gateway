@@ -1,5 +1,8 @@
-FROM registry.access.redhat.com/ubi10/go-toolset:1.27 AS builder
-ENV GOTOOLCHAIN=go1.27.3
+FROM registry.access.redhat.com/ubi9/go-toolset:1.27 AS builder
+# Build with the image's Red Hat Go (same ubi9 go-toolset as the downstream build).
+# GOTOOLCHAIN=local stops Go from downloading an upstream toolchain; the build
+# fails if go.mod requires a newer Go than the image provides.
+ENV GOTOOLCHAIN=local
 
 WORKDIR /workspace
 
