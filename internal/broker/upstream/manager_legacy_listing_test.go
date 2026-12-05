@@ -276,6 +276,26 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		assert.False(t, known)
 	})
 
+	t.Run("long TTL: polled at least every max age", func(t *testing.T) {
+		m := newLegacyMock(dual, "2026-07-28")
+		m.toolsCacheMeta = CacheMetadata{TTLMs: 3600000}
+		man, err := NewUpstreamMCPManager(m, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
+		require.NoError(t, err)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, DefaultLegacyToolsMaxAge, man.tickerInterval)
+
+		man.SetLegacyToolsMaxAge(time.Second)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, DefaultTickerInterval, man.tickerInterval, "not below the minimum poll interval")
+
+		m26 := newLegacyMock([]string{"2026-07-28"}, "2026-07-28")
+		m26.toolsCacheMeta = CacheMetadata{TTLMs: 3600000}
+		man26, err := NewUpstreamMCPManager(m26, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
+		require.NoError(t, err)
+		man26.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, time.Hour, man26.tickerInterval, "TTL kept without a 2025 listing")
+	})
+
 	t.Run("2026-only upstream: no legacy listing", func(t *testing.T) {
 		m := newLegacyMock([]string{"2026-07-28"}, "2026-07-28")
 		man, err := NewUpstreamMCPManager(m, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)

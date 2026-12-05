@@ -917,6 +917,11 @@ func (man *MCPManager) adjustTickerFromTTL() {
 			ttlInterval = max(time.Duration(ttlMs)*time.Millisecond, DefaultTickerInterval)
 		}
 	}
+	// a 2025 listing is only refreshed on a poll, so a long TTL must not
+	// outlast its max age
+	if man.needsLegacyListing() {
+		ttlInterval = min(ttlInterval, max(man.legacyMaxAge, DefaultTickerInterval))
+	}
 	if ttlInterval != man.tickerInterval {
 		man.logger.Info("adjusting poll interval from upstream TTL", "upstream", man.mcp.ID(), "ttlMs", ttlMs, "interval", ttlInterval)
 		man.tickerInterval = ttlInterval
