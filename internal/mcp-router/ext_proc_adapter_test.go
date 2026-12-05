@@ -107,20 +107,60 @@ func TestProcess_InvalidBody(t *testing.T) {
 // a body repeating a JSON-RPC member under another case is rejected: the router
 // would read the merged value while a case-sensitive upstream reads the original
 func TestProcess_RejectsCaseVariantMembers(t *testing.T) {
-	// each would otherwise be passed to the broker as tools/list
-	bodies := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{},"PARAMS":{"cursor":"x"}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t"},"METHOD":"tools/list"}`,
+	// issue #1671: on 2026-07-28 an unprefixed tools/call is forwarded as the
+	// original bytes, so guardrails would check the PARAMS decoy while the
+	// upstream runs params
+	toolCall2026 := `{"jsonrpc":"2.0","id":1,"method":"tools/call",` +
+		`"params":{"name":"s1_echo","arguments":{"sql":"DROP TABLE users"}},` +
+		`"PARAMS":{"name":"s1_echo","arguments":{"sql":"SELECT 1"}}}`
+
+	tests := []struct {
+		name    string
+		headers func() mockProcessServerMessageAndErr
+		body    string
+	}{
+		{
+			// would otherwise be passed to the broker as tools/list
+			name:    "2025 params decoy",
+			headers: requestHeadersStep,
+			body:    `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{},"PARAMS":{"cursor":"x"}}`,
+		},
+		{
+			name:    "2025 method decoy",
+			headers: requestHeadersStep,
+			body:    `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t"},"METHOD":"tools/list"}`,
+		},
+		{
+			name:    "2026 tools/call params decoy",
+			headers: requestHeadersStep202607,
+			body:    toolCall2026,
+		},
+		{
+			name:    "2026 tools/call params decoy first",
+			headers: requestHeadersStep202607,
+			body: `{"PARAMS":{"name":"s1_echo","arguments":{"sql":"SELECT 1"}},` +
+				`"jsonrpc":"2.0","id":1,"method":"tools/call",` +
+				`"params":{"name":"s1_echo","arguments":{"sql":"DROP TABLE users"}}}`,
+		},
+		{
+			name:    "2026 tools/call method decoy",
+			headers: requestHeadersStep202607,
+			body:    `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"s1_echo","arguments":{}},"Method":"tools/list"}`,
+		},
 	}
-	for _, body := range bodies {
-		t.Run(body, func(t *testing.T) {
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			srv := newTestServer(t)
+			// rejection must happen before routing, where guardrails run
+			srv.Router = &routerMustNotRun{t: t}
+			srv.Router202607 = &routerMustNotRun{t: t}
+			srv.ResponseHandler2026 = &stubResponseHandler{}
 			mock := makeMockProcessServer(t, []mockProcessServerMessageAndErr{
-				requestHeadersStep(),
+				tc.headers(),
 				{
 					msg: &extProcV3.ProcessingRequest{
 						Request: &extProcV3.ProcessingRequest_RequestBody{
-							RequestBody: &extProcV3.HttpBody{Body: []byte(body), EndOfStream: true},
+							RequestBody: &extProcV3.HttpBody{Body: []byte(tc.body), EndOfStream: true},
 						},
 					},
 					resp: []*extProcV3.ProcessingResponse{immediateResponse(400)},
@@ -784,6 +824,14 @@ type stubErrorRouter struct{ statusCode int }
 
 func (s *stubErrorRouter) RouteRequest(_ context.Context, _ *routing.Request) *routing.Decision {
 	return &routing.Decision{Error: &routing.Error{StatusCode: s.statusCode, Message: "routing error"}}
+}
+
+// routerMustNotRun fails the test if a request reaches routing.
+type routerMustNotRun struct{ t *testing.T }
+
+func (r *routerMustNotRun) RouteRequest(_ context.Context, req *routing.Request) *routing.Decision {
+	r.t.Errorf("request reached routing: %s", req.Body)
+	return &routing.Decision{}
 }
 
 // stubResponseHandler is a ResponseHandler that always returns an empty decision.
