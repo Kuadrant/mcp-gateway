@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Kuadrant/mcp-gateway/internal/broker"
+	"github.com/Kuadrant/mcp-gateway/internal/broker/upstream"
 	"github.com/Kuadrant/mcp-gateway/internal/clients"
 	config "github.com/Kuadrant/mcp-gateway/internal/config"
 	"github.com/Kuadrant/mcp-gateway/internal/elicitation"
@@ -62,6 +63,7 @@ type brokerConfig struct {
 	addr                       string
 	writeTimeoutSecs           int64
 	managerTickerIntervalSecs  int64
+	legacyToolsMaxAge          time.Duration
 	enforceCapabilityFiltering bool
 	invalidToolPolicy          string
 	discoveryToolsEnabled      bool
@@ -147,6 +149,8 @@ func parseFlags() *app {
 	flag.Int64Var(&bc.writeTimeoutSecs, "mcp-broker-write-timeout", 0,
 		"HTTP write timeout in seconds for the broker. Default 0 (disabled) for SSE notification support. Set > 0 to enable timeout.")
 	flag.Int64Var(&bc.managerTickerIntervalSecs, "mcp-check-interval", 60, "interval in seconds for MCP manager backend health checks. Default 60 seconds.")
+	flag.DurationVar(&bc.legacyToolsMaxAge, "legacy-tools-max-age", upstream.DefaultLegacyToolsMaxAge,
+		"for upstreams listed over 2026-07-28 that also serve 2025, how long the tools listed over a 2025 session are served to 2025 clients before they are listed again")
 	flag.BoolVar(&bc.enforceCapabilityFiltering, "enforce-capability-filtering", false,
 		"when enabled an x-mcp-authorized header will be needed to return any capabilities (tools, prompts)")
 	flag.StringVar(&bc.invalidToolPolicy, "invalid-tool-policy", "FilterOut", "policy for upstream tools with invalid schemas: FilterOut (default) or RejectServer")

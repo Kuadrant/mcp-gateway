@@ -66,6 +66,8 @@ can, and use this field only when you cannot.
 
 UserSpecificList servers follow the same filtering — per-user tools are fetched only from backends matching the client's protocol version.
 
+For a server that supports both versions, the broker also lists its tools over a 2025-11-25 session, and 2025-11-25 clients get each tool's `outputSchema` from that listing, since a server can advertise an `outputSchema` on 2026-07-28 that it doesn't return `structuredContent` for on 2025-11-25. The broker lists over 2025-11-25 again once that listing is older than `--legacy-tools-max-age` (default `5m`), and sooner when the server's tools change or it reconnects.
+
 ## Behaviour differences
 
 | | 2025-11-25 (stateful) | 2026-07-28 (stateless) |

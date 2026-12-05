@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Kuadrant/mcp-gateway/internal/config"
 	"github.com/Kuadrant/mcp-gateway/internal/protocol"
@@ -49,6 +50,17 @@ func (m *legacyMockMCP) ListToolsLegacy(context.Context) (*mcp.ListToolsResult, 
 	return res, nil
 }
 
+// testClock drives a manager's clock for the 2025 listing schedule.
+type testClock struct{ t time.Time }
+
+func newTestClock(man *MCPManager) *testClock {
+	c := &testClock{t: time.Unix(1_000_000, 0)}
+	man.now = func() time.Time { return c.t }
+	return c
+}
+
+func (c *testClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
 // notifyCounter counts NotifyMetadataChanged calls.
 type notifyCounter struct {
 	*MockToolsAdderDeleter
@@ -76,6 +88,7 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		gw := &notifyCounter{MockToolsAdderDeleter: newMockToolsAdderDeleter()}
 		man, err := NewUpstreamMCPManager(m, gw, nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
 		require.NoError(t, err)
+		clock := newTestClock(man)
 		man.manage(context.Background(), eventTypeTimer)
 
 		s, known := man.StatefulOutputSchema("gh_get_me")
@@ -87,37 +100,79 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		_, known = man.StatefulOutputSchema("gh_absent")
 		assert.False(t, known)
 
-		// timer poll, nothing changed: re-listed, no rebuild
+		// timer poll within the max age with only the 2025 schema removed
+		// (no list_changed, no reconnect): not re-listed yet
+		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
+		clock.advance(DefaultLegacyToolsMaxAge - time.Second)
 		man.manage(context.Background(), eventTypeTimer)
-		assert.Equal(t, 2, m.legacyCalls)
+		assert.Equal(t, 1, m.legacyCalls)
 		assert.Equal(t, 0, gw.notified)
 
-		// timer poll with only the 2025 schema removed (no list_changed, no
-		// reconnect): re-listed
-		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
+		// once the listing reaches the max age: re-listed
+		clock.advance(time.Second)
 		man.manage(context.Background(), eventTypeTimer)
-		assert.Equal(t, 3, m.legacyCalls)
+		assert.Equal(t, 2, m.legacyCalls)
 		s, known = man.StatefulOutputSchema("gh_get_me")
 		assert.True(t, known)
 		assert.Nil(t, s, "2025 schema removed upstream")
 		assert.Equal(t, 1, gw.notified)
 
-		// list_changed with only the 2025 definition changed: re-listed
+		// list_changed with only the 2025 definition changed: re-listed early
 		legacyOut2 := map[string]any{"type": "object", "properties": map[string]any{"y": map[string]any{"type": "string"}}}
 		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}, OutputSchema: legacyOut2}}
 		man.manage(context.Background(), eventTypeToolNotification)
-		assert.Equal(t, 4, m.legacyCalls)
+		assert.Equal(t, 3, m.legacyCalls)
 		s, known = man.StatefulOutputSchema("gh_get_me")
 		assert.True(t, known)
 		assert.Equal(t, legacyOut2, s)
 		assert.Equal(t, 2, gw.notified)
+
+		// reconnected over 2026 with only the 2025 definition changed: re-listed early
+		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}, OutputSchema: legacyOut}}
+		_ = m.Disconnect()
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 4, m.legacyCalls)
+		s, known = man.StatefulOutputSchema("gh_get_me")
+		assert.True(t, known)
+		assert.Equal(t, legacyOut, s)
+		assert.Equal(t, 3, gw.notified)
+
+		// 2026 tool set changed: re-listed early
+		m.tools = append(m.tools, mcp.Tool{Name: "new_tool", InputSchema: map[string]any{"type": "object"}})
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 5, m.legacyCalls)
 
 		// reconnected over 2025: the 2025 schemas no longer apply
 		m.protocolVersion = "2025-11-25"
 		man.manage(context.Background(), eventTypeTimer)
 		_, known = man.StatefulOutputSchema("gh_get_me")
 		assert.False(t, known)
-		assert.Equal(t, 3, gw.notified, "stateful cache rebuilt for the 2025 definitions")
+		assert.Equal(t, 4, gw.notified, "stateful cache rebuilt for the 2025 definitions")
+
+		// back on 2026 well within the old max age: listed straight away
+		m.protocolVersion = "2026-07-28"
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 6, m.legacyCalls)
+		_, known = man.StatefulOutputSchema("gh_get_me")
+		assert.True(t, known)
+	})
+
+	t.Run("configured max age", func(t *testing.T) {
+		m := newLegacyMock(dual, "2026-07-28")
+		man, err := NewUpstreamMCPManager(m, newMockToolsAdderDeleter(), nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
+		require.NoError(t, err)
+		man.SetLegacyToolsMaxAge(time.Minute)
+		clock := newTestClock(man)
+		man.manage(context.Background(), eventTypeTimer)
+		clock.advance(59 * time.Second)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 1, m.legacyCalls)
+		clock.advance(time.Second)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 2, m.legacyCalls)
+
+		man.SetLegacyToolsMaxAge(0)
+		assert.Equal(t, DefaultLegacyToolsMaxAge, man.legacyMaxAge, "0 means default")
 	})
 
 	t.Run("reconnected over 2026 with the 2025 listing failing: stateful cache rebuilt", func(t *testing.T) {
@@ -135,25 +190,59 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		assert.Equal(t, 1, gw.notified)
 	})
 
-	t.Run("legacy listing failure: unknown, retried next cycle", func(t *testing.T) {
+	t.Run("legacy listing failure: unknown, retried with backoff", func(t *testing.T) {
 		m := newLegacyMock(dual, "2026-07-28")
 		m.legacyErr = errors.New("boom")
 		gw := &notifyCounter{MockToolsAdderDeleter: newMockToolsAdderDeleter()}
 		man, err := NewUpstreamMCPManager(m, gw, nil, slog.Default(), 0, InvalidToolPolicyFilterOut)
 		require.NoError(t, err)
+		clock := newTestClock(man)
 		man.manage(context.Background(), eventTypeTimer)
 		_, known := man.StatefulOutputSchema("gh_get_me")
 		assert.False(t, known)
 		assert.Equal(t, 0, gw.notified)
 
+		// within the backoff: not retried, even on list_changed
+		man.manage(context.Background(), eventTypeTimer)
+		man.manage(context.Background(), eventTypeToolNotification)
+		assert.Equal(t, 1, m.legacyCalls)
+
+		// backoff grows between failed retries
+		clock.advance(1100 * time.Millisecond)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 2, m.legacyCalls, "retried after the first backoff")
+		clock.advance(1100 * time.Millisecond)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 2, m.legacyCalls, "second backoff is longer")
+
 		m.legacyErr = nil
 		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
+		clock.advance(1200 * time.Millisecond)
 		man.manage(context.Background(), eventTypeTimer)
-		assert.Equal(t, 2, m.legacyCalls, "retried next poll")
+		assert.Equal(t, 3, m.legacyCalls)
 		assert.Equal(t, 1, gw.notified, "late listing rebuilds the stateful cache")
 		s, known := man.StatefulOutputSchema("gh_get_me")
 		assert.True(t, known)
 		assert.Nil(t, s)
+
+		// a failed refresh drops the stale listing
+		m.legacyErr = errors.New("boom")
+		clock.advance(DefaultLegacyToolsMaxAge)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 4, m.legacyCalls)
+		_, known = man.StatefulOutputSchema("gh_get_me")
+		assert.False(t, known)
+		assert.Equal(t, 2, gw.notified)
+
+		// the backoff restarted after the success and stays capped at the max age
+		clock.advance(1100 * time.Millisecond)
+		man.manage(context.Background(), eventTypeTimer)
+		assert.Equal(t, 5, m.legacyCalls, "backoff reset by the earlier success")
+		for range 20 {
+			clock.advance(DefaultLegacyToolsMaxAge + DefaultLegacyToolsMaxAge/10)
+			man.manage(context.Background(), eventTypeTimer)
+		}
+		assert.Equal(t, 25, m.legacyCalls, "retried at least once per max age plus jitter")
 	})
 
 	t.Run("invalid 2025 outputSchema: omitted", func(t *testing.T) {

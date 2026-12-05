@@ -237,6 +237,16 @@ type MCPManager struct {
 	// legacyListed records whether the last tools fetch needed the 2025
 	// listing, so a change in either direction rebuilds the stateful cache.
 	legacyListed bool
+	// legacyMaxAge bounds how long a 2025 listing is served before it is
+	// listed again. legacyNextListing is when that is due, or when to retry
+	// after a failed listing (legacyBackoff). newSession is set when Connect
+	// opens a new upstream session, whose 2025 definitions may differ from the
+	// last listing (e.g. an upgraded upstream). only touched from the manage loop.
+	legacyMaxAge      time.Duration
+	legacyNextListing time.Time
+	legacyBackoff     wait.Backoff
+	newSession        bool
+	now               func() time.Time
 
 	promptsServer PromptsAdderDeleter
 	// serverPrompts is an internal copy with prefixed names
@@ -388,7 +398,20 @@ func NewUpstreamMCPManager(upstream MCP, gatewayServer ToolsAdderDeleter, prompt
 		toolsDiscovered:    toolsDiscovered,
 		connectionFailures: connectionFailures,
 		toolsListBytes:     toolsListBytes,
+		legacyMaxAge:       DefaultLegacyToolsMaxAge,
+		legacyBackoff:      newLegacyBackoff(DefaultLegacyToolsMaxAge),
+		now:                time.Now,
 	}, nil
+}
+
+// SetLegacyToolsMaxAge sets how long a 2025 listing is served before it is
+// listed again (use 0 for default). Must be called before Start.
+func (man *MCPManager) SetLegacyToolsMaxAge(maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = DefaultLegacyToolsMaxAge
+	}
+	man.legacyMaxAge = maxAge
+	man.legacyBackoff = newLegacyBackoff(maxAge)
 }
 
 // SetOnConnect registers a callback invoked after a successful upstream connection.
@@ -513,6 +536,7 @@ func (man *MCPManager) registerCallbacks() func() {
 		}
 	})
 	return func() {
+		man.newSession = true
 		man.mcp.OnConnectionLost(func(err error) {
 			man.logger.Warn("connection lost, clearing session for reconnect", "upstream mcp server", man.mcp.ID(), "error", err)
 			_ = man.mcp.Disconnect()
@@ -626,13 +650,17 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 					man.recordBackendError(span, toolErr)
 					man.logger.ErrorContext(ctx, "tool conflict detected", "upstream mcp server", man.mcp.ID(), "error", toolErr)
 				} else {
-					// re-list over 2025 on every tools fetch: the 2025 definitions
-					// can change with no change the 2026 diff can see
 					needsLegacy := man.needsLegacyListing()
-					var legacySchemas map[string]any
-					if needsLegacy {
+					legacySchemas := man.statefulOutputSchemas
+					switch {
+					case !needsLegacy:
+						legacySchemas = nil
+						man.legacyNextListing = time.Time{}
+						man.legacyBackoff = newLegacyBackoff(man.legacyMaxAge)
+					case man.legacyListingDue(event, len(toAdd) > 0 || len(toRemove) > 0):
 						legacySchemas = man.fetchStatefulOutputSchemas(ctx)
 					}
+					man.newSession = false
 					man.toolsLock.Lock()
 					statefulChanged := needsLegacy != man.legacyListed ||
 						!reflect.DeepEqual(man.statefulOutputSchemas, legacySchemas)
@@ -949,6 +977,35 @@ type legacyToolLister interface {
 // stall the manage loop.
 const legacyListTimeout = 30 * time.Second
 
+// DefaultLegacyToolsMaxAge is the default for how long a 2025 listing is
+// served before it is listed again.
+const DefaultLegacyToolsMaxAge = 5 * time.Minute
+
+// newLegacyBackoff paces retries of a failed 2025 listing with jitter, capped
+// at the max age (plus jitter) so a failing upstream is retried about that often.
+func newLegacyBackoff(maxAge time.Duration) wait.Backoff {
+	return wait.Backoff{
+		Duration: 1 * time.Second,
+		Factor:   2,
+		Jitter:   0.1,
+		Steps:    10, // effectively unlimited if we cap it
+		Cap:      maxAge,
+	}
+}
+
+// legacyListingDue reports whether this tools fetch should list over 2025.
+// a known listing is refreshed early when the 2026 tool set changes, on
+// list_changed, or on a new upstream session, since any of these can change
+// the 2025 definitions; otherwise it is refreshed once older than the max
+// age. a failed listing is retried after its backoff.
+func (man *MCPManager) legacyListingDue(event eventType, toolSetChanged bool) bool {
+	if man.statefulOutputSchemas != nil &&
+		(toolSetChanged || event == eventTypeToolNotification || man.newSession) {
+		return true
+	}
+	return !man.now().Before(man.legacyNextListing)
+}
+
 // needsLegacyListing reports whether the upstream's catalog was listed over a
 // 2026-07-28 (or later) session while it also serves the stateful (2025)
 // route, so 2025 clients need the tool definitions of a 2025 session.
@@ -966,18 +1023,23 @@ func (man *MCPManager) needsLegacyListing() bool {
 }
 
 // fetchStatefulOutputSchemas lists the upstream over a 2025 session and maps
-// each served tool name to its 2025 outputSchema. Returns nil on failure, so
-// the broker falls back to dropping outputSchema for these tools. a schema
-// that fails the output-schema checks the 2026 listing gets is omitted.
+// each served tool name to its 2025 outputSchema, and schedules the next
+// listing. Returns nil on failure, so the broker falls back to dropping
+// outputSchema for these tools until a retry succeeds. a schema that fails
+// the output-schema checks the 2026 listing gets is omitted.
 func (man *MCPManager) fetchStatefulOutputSchemas(ctx context.Context) map[string]any {
 	ctx, cancel := context.WithTimeout(ctx, legacyListTimeout)
 	defer cancel()
 	res, err := man.mcp.(legacyToolLister).ListToolsLegacy(ctx)
 	if err != nil {
+		retry := man.legacyBackoff.Step()
+		man.legacyNextListing = man.now().Add(retry)
 		man.logger.WarnContext(ctx, "failed to list tools over a 2025 session; 2025 clients get no outputSchema for this upstream",
-			"upstream mcp server", man.mcp.ID(), "error", err)
+			"upstream mcp server", man.mcp.ID(), "retryIn", retry, "error", err)
 		return nil
 	}
+	man.legacyBackoff = newLegacyBackoff(man.legacyMaxAge)
+	man.legacyNextListing = man.now().Add(man.legacyMaxAge)
 	schemas := make(map[string]any, len(res.Tools))
 	for _, t := range res.Tools {
 		if t == nil {
