@@ -605,6 +605,7 @@ func (up *MCPServer) GetConfig() config.MCPServer {
 		Hint:                up.Hint,
 		Tags:                tags,
 		GuardrailsConfigIDs: guardrailsConfigIDs,
+		LegacyToolsMaxAge:   up.LegacyToolsMaxAge,
 
 		SupportedProtocolVersions: supportedProtocolVersions,
 	}

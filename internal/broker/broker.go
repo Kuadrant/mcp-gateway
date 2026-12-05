@@ -654,7 +654,7 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 			m.logger.ErrorContext(ctx, "failed to create manager", "server id", mcpServer.ID(), "error", err)
 			continue
 		}
-		manager.SetLegacyToolsMaxAge(m.legacyToolsMaxAge)
+		manager.SetLegacyToolsMaxAge(m.legacyToolsMaxAgeFor(ctx, mcpServer))
 		manager.SetOnConnect(func() {
 			m.mcpLock.RLock()
 			defer m.mcpLock.RUnlock()
@@ -692,6 +692,20 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 	m.vsLock.Unlock()
 
 	m.refreshRoutingTable()
+}
+
+// legacyToolsMaxAgeFor returns the server's legacyToolsMaxAge override, or the
+// broker default when it is unset or invalid.
+func (m *mcpBrokerImpl) legacyToolsMaxAgeFor(ctx context.Context, mcpServer *config.MCPServer) time.Duration {
+	if mcpServer.LegacyToolsMaxAge == "" {
+		return m.legacyToolsMaxAge
+	}
+	maxAge, err := time.ParseDuration(mcpServer.LegacyToolsMaxAge)
+	if err != nil || maxAge <= 0 {
+		m.logger.WarnContext(ctx, "ignoring invalid legacyToolsMaxAge, using the broker default", "mcpID", mcpServer.ID(), "value", mcpServer.LegacyToolsMaxAge)
+		return m.legacyToolsMaxAge
+	}
+	return maxAge
 }
 
 func (m *mcpBrokerImpl) RegisteredMCPServers() map[config.UpstreamMCPID]upstream.ActiveMCPServer {

@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -902,6 +903,60 @@ func TestParseGuardrailsConfigIDs(t *testing.T) {
 			got := parseGuardrailsConfigIDs(tt.annotations)
 			if strings.Join(got, ",") != strings.Join(tt.want, ",") || (got == nil) != (tt.want == nil) {
 				t.Fatalf("parseGuardrailsConfigIDs = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseLegacyToolsMaxAge(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        string
+		wantErr     bool
+	}{
+		{name: "nil annotations"},
+		{name: "unset", annotations: map[string]string{}},
+		{name: "normalized", annotations: map[string]string{LegacyToolsMaxAgeAnnotation: " 90s "}, want: "1m30s"},
+		{name: "not a duration", annotations: map[string]string{LegacyToolsMaxAgeAnnotation: "ten minutes"}, wantErr: true},
+		{name: "zero", annotations: map[string]string{LegacyToolsMaxAgeAnnotation: "0s"}, wantErr: true},
+		{name: "negative", annotations: map[string]string{LegacyToolsMaxAgeAnnotation: "-1m"}, wantErr: true},
+		{name: "empty", annotations: map[string]string{LegacyToolsMaxAgeAnnotation: ""}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseLegacyToolsMaxAge(tt.annotations)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseLegacyToolsMaxAge error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("parseLegacyToolsMaxAge = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMCPServerRegistrationPredicateAnnotations(t *testing.T) {
+	withAnnotations := func(annotations map[string]string) *mcpv1.MCPServerRegistration {
+		return &mcpv1.MCPServerRegistration{ObjectMeta: metav1.ObjectMeta{Generation: 1, Annotations: annotations}}
+	}
+	tests := []struct {
+		name     string
+		old, new map[string]string
+		want     bool
+	}{
+		{name: "unrelated annotation", old: nil, new: map[string]string{"example.com/other": "x"}, want: false},
+		{name: "guardrails added", old: nil, new: map[string]string{ManagedGuardrailsAnnotation: "pii"}, want: true},
+		{name: "max age added", old: nil, new: map[string]string{LegacyToolsMaxAgeAnnotation: "10m"}, want: true},
+		{name: "max age changed", old: map[string]string{LegacyToolsMaxAgeAnnotation: "10m"}, new: map[string]string{LegacyToolsMaxAgeAnnotation: "20m"}, want: true},
+		{name: "max age removed", old: map[string]string{LegacyToolsMaxAgeAnnotation: "10m"}, new: nil, want: true},
+		{name: "max age unchanged", old: map[string]string{LegacyToolsMaxAgeAnnotation: "10m"}, new: map[string]string{LegacyToolsMaxAgeAnnotation: "10m"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mcpServerRegistrationPredicate().Update(event.UpdateEvent{ObjectOld: withAnnotations(tt.old), ObjectNew: withAnnotations(tt.new)})
+			if got != tt.want {
+				t.Fatalf("Update = %v, want %v", got, tt.want)
 			}
 		})
 	}

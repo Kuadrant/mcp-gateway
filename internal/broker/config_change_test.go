@@ -248,3 +248,23 @@ func TestFilterTools_DropsScopeChangeSentinel(t *testing.T) {
 	require.Len(t, res.Tools, 1)
 	require.Equal(t, "real_tool", res.Tools[0].Name)
 }
+
+func TestLegacyToolsMaxAgeFor(t *testing.T) {
+	b := &mcpBrokerImpl{logger: slog.Default(), legacyToolsMaxAge: 5 * time.Minute}
+	tests := []struct {
+		name  string
+		value string
+		want  time.Duration
+	}{
+		{name: "unset uses the broker default", value: "", want: 5 * time.Minute},
+		{name: "override", value: "10m0s", want: 10 * time.Minute},
+		{name: "invalid uses the broker default", value: "ten minutes", want: 5 * time.Minute},
+		{name: "non-positive uses the broker default", value: "0s", want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := b.legacyToolsMaxAgeFor(context.Background(), &config.MCPServer{Name: "s", LegacyToolsMaxAge: tt.value})
+			require.Equal(t, tt.want, got)
+		})
+	}
+}

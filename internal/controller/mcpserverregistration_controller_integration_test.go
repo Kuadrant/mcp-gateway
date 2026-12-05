@@ -1483,6 +1483,102 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 		})
 	})
 
+	Context("When MCPServerRegistration has the legacy-tools-max-age annotation", func() {
+		const (
+			resourceName  = "test-mcpsr-max-age"
+			httpRouteName = "test-route-max-age"
+			gatewayName   = "test-gw-max-age"
+			serviceName   = "test-svc-max-age"
+			extName       = "test-ext-max-age"
+		)
+
+		ctx := context.Background()
+
+		mcpsrNamespacedName := types.NamespacedName{
+			Name:      resourceName,
+			Namespace: "default",
+		}
+
+		BeforeEach(func() {
+			gw := createTestGateway(gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, gw)).To(Succeed())
+
+			svc := createTestService(serviceName, "default", 8080)
+			Expect(testK8sClient.Create(ctx, svc)).To(Succeed())
+
+			httpRoute := createTestHTTPRoute(httpRouteName, "default", "test.example.com", serviceName, 8080, gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, httpRoute)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				route := &gatewayv1.HTTPRoute{}
+				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{Name: httpRouteName, Namespace: "default"}, route)).To(Succeed())
+				g.Expect(setHTTPRouteAcceptedStatus(ctx, route, gatewayName, "default")).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			mcpExt := createTestMCPGatewayExtension(extName, "default", gatewayName, "default")
+			Expect(testK8sClient.Create(ctx, mcpExt)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				ext := &mcpv1.MCPGatewayExtension{}
+				g.Expect(testK8sClient.Get(ctx, types.NamespacedName{Name: extName, Namespace: "default"}, ext)).To(Succeed())
+				ext.SetReadyCondition(metav1.ConditionTrue, mcpv1.ConditionReasonSuccess, "ready")
+				g.Expect(testK8sClient.Status().Update(ctx, ext)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+		})
+
+		AfterEach(func() {
+			forceDeleteTestMCPServerRegistration(ctx, resourceName, "default")
+			forceDeleteTestMCPGatewayExtension(ctx, extName, "default")
+			deleteTestHTTPRoute(ctx, httpRouteName, "default")
+			deleteTestService(ctx, serviceName, "default")
+			deleteTestGateway(ctx, gatewayName, "default")
+		})
+
+		reconcileToReadyAndGetConfig := func(annotation string) config.MCPServer {
+			mcpsr := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "max_age_")
+			mcpsr.Annotations = map[string]string{LegacyToolsMaxAgeAnnotation: annotation}
+			Expect(testK8sClient.Create(ctx, mcpsr)).To(Succeed())
+
+			configWriter := newMockMCPServerConfigReaderWriter()
+			reconciler := newMCPServerReconciler(configWriter)
+			waitForMCPServerRegistrationCacheSync(ctx, mcpsrNamespacedName)
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			waitForMCPServerRegistrationFinalizer(ctx, mcpsrNamespacedName)
+
+			Eventually(func(g Gomega) {
+				_, reconcileErr := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
+				g.Expect(reconcileErr).NotTo(HaveOccurred())
+
+				updated := &mcpv1.MCPServerRegistration{}
+				g.Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, updated)).To(Succeed())
+				cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			var found *config.MCPServer
+			Eventually(func(g Gomega) {
+				for _, server := range configWriter.upsertedServers {
+					if server.Name == fmt.Sprintf("default/%s", resourceName) {
+						found = &server
+					}
+				}
+				g.Expect(found).NotTo(BeNil(), "server not found in upserted configs")
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			return *found
+		}
+
+		It("writes the annotation into the server config as a normalized duration", func() {
+			Expect(reconcileToReadyAndGetConfig("90s").LegacyToolsMaxAge).To(Equal("1m30s"))
+		})
+
+		It("ignores an invalid annotation and stays Ready", func() {
+			Expect(reconcileToReadyAndGetConfig("soon").LegacyToolsMaxAge).To(BeEmpty())
+		})
+	})
+
 	Context("When MCPServerRegistration has oauth2ClientCredentials", func() {
 		const (
 			resourceName  = "test-mcpsr-oauth2"

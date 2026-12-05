@@ -488,6 +488,37 @@ func TestMCPServer_ConfigChanged(t *testing.T) {
 			expectChanged: true,
 		},
 		{
+			name: "legacyToolsMaxAge set",
+			current: &MCPServer{
+				Name:              "server1",
+				Prefix:            "s1_",
+				Hostname:          "server1.local",
+				LegacyToolsMaxAge: "10m0s",
+			},
+			existing: MCPServer{
+				Name:     "server1",
+				Prefix:   "s1_",
+				Hostname: "server1.local",
+			},
+			expectChanged: true,
+		},
+		{
+			name: "legacyToolsMaxAge unchanged",
+			current: &MCPServer{
+				Name:              "server1",
+				Prefix:            "s1_",
+				Hostname:          "server1.local",
+				LegacyToolsMaxAge: "10m0s",
+			},
+			existing: MCPServer{
+				Name:              "server1",
+				Prefix:            "s1_",
+				Hostname:          "server1.local",
+				LegacyToolsMaxAge: "10m0s",
+			},
+			expectChanged: false,
+		},
+		{
 			name: "guardrailsConfigIDs changed",
 			current: &MCPServer{
 				Name:                "server1",
