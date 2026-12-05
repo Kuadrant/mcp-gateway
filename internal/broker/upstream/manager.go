@@ -399,7 +399,7 @@ func NewUpstreamMCPManager(upstream MCP, gatewayServer ToolsAdderDeleter, prompt
 		connectionFailures: connectionFailures,
 		toolsListBytes:     toolsListBytes,
 		legacyMaxAge:       DefaultLegacyToolsMaxAge,
-		legacyBackoff:      newLegacyBackoff(DefaultLegacyToolsMaxAge),
+		legacyBackoff:      newLegacyBackoff(tickerInterval, DefaultLegacyToolsMaxAge),
 		now:                time.Now,
 	}, nil
 }
@@ -411,7 +411,7 @@ func (man *MCPManager) SetLegacyToolsMaxAge(maxAge time.Duration) {
 		maxAge = DefaultLegacyToolsMaxAge
 	}
 	man.legacyMaxAge = maxAge
-	man.legacyBackoff = newLegacyBackoff(maxAge)
+	man.legacyBackoff = newLegacyBackoff(man.configuredInterval, maxAge)
 }
 
 // SetOnConnect registers a callback invoked after a successful upstream connection.
@@ -656,7 +656,7 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 					case !needsLegacy:
 						legacySchemas = nil
 						man.legacyNextListing = time.Time{}
-						man.legacyBackoff = newLegacyBackoff(man.legacyMaxAge)
+						man.legacyBackoff = newLegacyBackoff(man.configuredInterval, man.legacyMaxAge)
 					case man.legacyListingDue(event, len(toAdd) > 0 || len(toRemove) > 0):
 						legacySchemas = man.fetchStatefulOutputSchemas(ctx)
 					}
@@ -983,9 +983,11 @@ const DefaultLegacyToolsMaxAge = 5 * time.Minute
 
 // newLegacyBackoff paces retries of a failed 2025 listing with jitter, capped
 // at the max age (plus jitter) so a failing upstream is retried about that often.
-func newLegacyBackoff(maxAge time.Duration) wait.Backoff {
+// Listings are only attempted on the manager's poll, so retries start at the
+// poll interval.
+func newLegacyBackoff(pollInterval, maxAge time.Duration) wait.Backoff {
 	return wait.Backoff{
-		Duration: 1 * time.Second,
+		Duration: min(pollInterval, maxAge),
 		Factor:   2,
 		Jitter:   0.1,
 		Steps:    10, // effectively unlimited if we cap it
@@ -1038,7 +1040,7 @@ func (man *MCPManager) fetchStatefulOutputSchemas(ctx context.Context) map[strin
 			"upstream mcp server", man.mcp.ID(), "retryIn", retry, "error", err)
 		return nil
 	}
-	man.legacyBackoff = newLegacyBackoff(man.legacyMaxAge)
+	man.legacyBackoff = newLegacyBackoff(man.configuredInterval, man.legacyMaxAge)
 	man.legacyNextListing = man.now().Add(man.legacyMaxAge)
 	schemas := make(map[string]any, len(res.Tools))
 	for _, t := range res.Tools {

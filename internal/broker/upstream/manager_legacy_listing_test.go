@@ -202,22 +202,24 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		assert.False(t, known)
 		assert.Equal(t, 0, gw.notified)
 
-		// within the backoff: not retried, even on list_changed
+		// within the backoff, which starts at the poll interval: not retried,
+		// even on list_changed
+		clock.advance(DefaultTickerInterval / 2)
 		man.manage(context.Background(), eventTypeTimer)
 		man.manage(context.Background(), eventTypeToolNotification)
 		assert.Equal(t, 1, m.legacyCalls)
 
 		// backoff grows between failed retries
-		clock.advance(1100 * time.Millisecond)
+		clock.advance(DefaultTickerInterval * 6 / 10)
 		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 2, m.legacyCalls, "retried after the first backoff")
-		clock.advance(1100 * time.Millisecond)
+		clock.advance(DefaultTickerInterval * 11 / 10)
 		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 2, m.legacyCalls, "second backoff is longer")
 
 		m.legacyErr = nil
 		m.legacyTools = []mcp.Tool{{Name: "get_me", InputSchema: map[string]any{"type": "object"}}}
-		clock.advance(1200 * time.Millisecond)
+		clock.advance(DefaultTickerInterval * 12 / 10)
 		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 3, m.legacyCalls)
 		assert.Equal(t, 1, gw.notified, "late listing rebuilds the stateful cache")
@@ -235,7 +237,7 @@ func TestMCPManager_StatefulOutputSchemaFromLegacyListing(t *testing.T) {
 		assert.Equal(t, 2, gw.notified)
 
 		// the backoff restarted after the success and stays capped at the max age
-		clock.advance(1100 * time.Millisecond)
+		clock.advance(DefaultTickerInterval * 11 / 10)
 		man.manage(context.Background(), eventTypeTimer)
 		assert.Equal(t, 5, m.legacyCalls, "backoff reset by the earlier success")
 		for range 20 {
