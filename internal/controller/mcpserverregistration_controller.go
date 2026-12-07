@@ -77,6 +77,10 @@ const (
 	// ManagedGuardrailsAnnotation is the annotation for the guardrails config IDs
 	ManagedGuardrailsAnnotation = "mcp.kuadrant.io/guardrails-config-ids"
 
+	// LegacyToolsMaxAgeAnnotation overrides the broker's --legacy-tools-max-age
+	// for this server, as a Go duration such as "10m"
+	LegacyToolsMaxAgeAnnotation = "mcp.kuadrant.io/legacy-tools-max-age"
+
 	// guardrailsNotAppliedRequeueTime polls for the gateway config write, which
 	// may land without an MCPGatewayExtension change event
 	guardrailsNotAppliedRequeueTime = 10 * time.Second
@@ -415,6 +419,24 @@ func parseGuardrailsConfigIDs(annotations map[string]string) []string {
 	return out
 }
 
+// parseLegacyToolsMaxAge returns LegacyToolsMaxAgeAnnotation as a normalized
+// duration, or "" when unset. An invalid or non-positive value returns an
+// error and "", so the broker default applies.
+func parseLegacyToolsMaxAge(annotations map[string]string) (string, error) {
+	raw, ok := annotations[LegacyToolsMaxAgeAnnotation]
+	if !ok {
+		return "", nil
+	}
+	maxAge, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("invalid %s annotation %q: %w", LegacyToolsMaxAgeAnnotation, raw, err)
+	}
+	if maxAge <= 0 {
+		return "", fmt.Errorf("invalid %s annotation %q: must be positive", LegacyToolsMaxAgeAnnotation, raw)
+	}
+	return maxAge.String(), nil
+}
+
 // requireGatewayGuardrails fails closed when the gateway can't run the rails
 // this registration needs: an unresolved guardrails secret evicts everything
 // on that gateway; per-server IDs additionally require guardrails-ref, since
@@ -442,7 +464,7 @@ func requireGatewayGuardrails(exts []*mcpv1.MCPGatewayExtension, perServerIDs []
 }
 
 // mcpServerRegistrationPredicate reconciles on generation changes plus the
-// guardrails annotation, which doesn't bump generation.
+// guardrails and legacy-tools-max-age annotations, which don't bump generation.
 func mcpServerRegistrationPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return true },
@@ -455,9 +477,14 @@ func mcpServerRegistrationPredicate() predicate.Predicate {
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
 				return true
 			}
-			oldIDs, oldOK := e.ObjectOld.GetAnnotations()[ManagedGuardrailsAnnotation]
-			newIDs, newOK := e.ObjectNew.GetAnnotations()[ManagedGuardrailsAnnotation]
-			return oldOK != newOK || oldIDs != newIDs
+			for _, key := range []string{ManagedGuardrailsAnnotation, LegacyToolsMaxAgeAnnotation} {
+				oldVal, oldOK := e.ObjectOld.GetAnnotations()[key]
+				newVal, newOK := e.ObjectNew.GetAnnotations()[key]
+				if oldOK != newOK || oldVal != newVal {
+					return true
+				}
+			}
+			return false
 		},
 	}
 }
@@ -666,6 +693,12 @@ func (r *MCPReconciler) buildMCPServerConfig(ctx context.Context, targetRoute *g
 		SupportedProtocolVersions: append([]string(nil), mcpsr.Spec.SupportedProtocolVersions...),
 		GuardrailsConfigIDs:       parseGuardrailsConfigIDs(mcpsr.Annotations),
 	}
+
+	legacyToolsMaxAge, err := parseLegacyToolsMaxAge(mcpsr.Annotations)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "ignoring annotation, the broker default applies", "mcpserverregistration", client.ObjectKeyFromObject(mcpsr))
+	}
+	serverConfig.LegacyToolsMaxAge = legacyToolsMaxAge
 
 	if mcpsr.Spec.TokenURLElicitation != nil {
 		serverConfig.TokenURLElicitation = &config.TokenURLElicitationConfig{

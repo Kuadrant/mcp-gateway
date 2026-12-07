@@ -125,6 +125,10 @@ type mcpBrokerImpl struct {
 	// managerTickerInterval is the interval for MCP manager backend health checks
 	managerTickerInterval time.Duration
 
+	// legacyToolsMaxAge bounds how long a 2025 tool listing is served before
+	// the manager lists over 2025 again
+	legacyToolsMaxAge time.Duration
+
 	// invalidToolPolicy controls behavior when upstream tools have invalid schemas
 	invalidToolPolicy upstream.InvalidToolPolicy
 
@@ -221,6 +225,14 @@ func WithTrustedHeadersPublicKey(key string) Option {
 func WithManagerTickerInterval(interval time.Duration) Option {
 	return func(mb *mcpBrokerImpl) {
 		mb.managerTickerInterval = interval
+	}
+}
+
+// WithLegacyToolsMaxAge sets how long a 2025 tool listing is served before it
+// is listed again, for upstreams listed over 2026-07-28 that also serve 2025
+func WithLegacyToolsMaxAge(maxAge time.Duration) Option {
+	return func(mb *mcpBrokerImpl) {
+		mb.legacyToolsMaxAge = maxAge
 	}
 }
 
@@ -642,6 +654,7 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 			m.logger.ErrorContext(ctx, "failed to create manager", "server id", mcpServer.ID(), "error", err)
 			continue
 		}
+		manager.SetLegacyToolsMaxAge(m.legacyToolsMaxAgeFor(ctx, mcpServer))
 		manager.SetOnConnect(func() {
 			m.mcpLock.RLock()
 			defer m.mcpLock.RUnlock()
@@ -679,6 +692,20 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 	m.vsLock.Unlock()
 
 	m.refreshRoutingTable()
+}
+
+// legacyToolsMaxAgeFor returns the server's legacyToolsMaxAge override, or the
+// broker default when it is unset or invalid.
+func (m *mcpBrokerImpl) legacyToolsMaxAgeFor(ctx context.Context, mcpServer *config.MCPServer) time.Duration {
+	if mcpServer.LegacyToolsMaxAge == "" {
+		return m.legacyToolsMaxAge
+	}
+	maxAge, err := time.ParseDuration(mcpServer.LegacyToolsMaxAge)
+	if err != nil || maxAge <= 0 {
+		m.logger.WarnContext(ctx, "ignoring invalid legacyToolsMaxAge, using the broker default", "mcpID", mcpServer.ID(), "value", mcpServer.LegacyToolsMaxAge)
+		return m.legacyToolsMaxAge
+	}
+	return maxAge
 }
 
 func (m *mcpBrokerImpl) RegisteredMCPServers() map[config.UpstreamMCPID]upstream.ActiveMCPServer {

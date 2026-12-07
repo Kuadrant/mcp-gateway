@@ -46,6 +46,7 @@ func TestNewUpstreamMCP(t *testing.T) {
 		State:               string(mcpv1.ServerStateEnabled),
 		Hostname:            "dummy",
 		GuardrailsConfigIDs: []string{"pii"},
+		LegacyToolsMaxAge:   "10m0s",
 		OAuth2: &config.OAuth2ClientCredentials{
 			TokenURL:     "https://as.example.com/token",
 			ClientID:     "broker",

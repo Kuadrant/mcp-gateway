@@ -27,10 +27,15 @@ func (a *app) createBroker() {
 		panic("flag mcp-check-interval cannot be 0 or less seconds")
 	}
 
+	if a.brokerCfg.legacyToolsMaxAge <= 0 {
+		panic("flag legacy-tools-max-age must be greater than 0")
+	}
+
 	brokerOpts := []broker.Option{
 		broker.WithEnforceCapabilityFilter(a.brokerCfg.enforceCapabilityFiltering),
 		broker.WithTrustedHeadersPublicKey(os.Getenv("TRUSTED_HEADER_PUBLIC_KEY")),
 		broker.WithManagerTickerInterval(managerTickerInterval),
+		broker.WithLegacyToolsMaxAge(a.brokerCfg.legacyToolsMaxAge),
 		broker.WithInvalidToolPolicy(invalidToolPolicy),
 		broker.WithElicitationEnabled(a.brokerCfg.enableURLElicitation),
 		broker.WithDiscoveryToolsEnabled(a.brokerCfg.discoveryToolsEnabled),

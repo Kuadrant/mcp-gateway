@@ -228,6 +228,25 @@ type MCPManager struct {
 	tools          []mcp.Tool
 	toolsMap       map[string]*mcp.Tool
 	servedToolsMap map[string]*mcp.Tool
+	// statefulOutputSchemas maps served tool names to the outputSchema the
+	// upstream advertises on a 2025 session (nil value: listed without one).
+	// only populated for upstreams whose discovery session negotiated
+	// 2026-07-28 or later but which also serve the stateful (2025) route; a
+	// nil map means unknown.
+	statefulOutputSchemas map[string]any
+	// legacyListed records whether the last tools fetch needed the 2025
+	// listing, so a change in either direction rebuilds the stateful cache.
+	legacyListed bool
+	// legacyMaxAge bounds how long a 2025 listing is served before it is
+	// listed again. legacyNextListing is when that is due, or when to retry
+	// after a failed listing (legacyBackoff). newSession is set when Connect
+	// opens a new upstream session, whose 2025 definitions may differ from the
+	// last listing (e.g. an upgraded upstream). only touched from the manage loop.
+	legacyMaxAge      time.Duration
+	legacyNextListing time.Time
+	legacyBackoff     wait.Backoff
+	newSession        bool
+	now               func() time.Time
 
 	promptsServer PromptsAdderDeleter
 	// serverPrompts is an internal copy with prefixed names
@@ -379,7 +398,20 @@ func NewUpstreamMCPManager(upstream MCP, gatewayServer ToolsAdderDeleter, prompt
 		toolsDiscovered:    toolsDiscovered,
 		connectionFailures: connectionFailures,
 		toolsListBytes:     toolsListBytes,
+		legacyMaxAge:       DefaultLegacyToolsMaxAge,
+		legacyBackoff:      newLegacyBackoff(tickerInterval, DefaultLegacyToolsMaxAge),
+		now:                time.Now,
 	}, nil
+}
+
+// SetLegacyToolsMaxAge sets how long a 2025 listing is served before it is
+// listed again (use 0 for default). Must be called before Start.
+func (man *MCPManager) SetLegacyToolsMaxAge(maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = DefaultLegacyToolsMaxAge
+	}
+	man.legacyMaxAge = maxAge
+	man.legacyBackoff = newLegacyBackoff(man.configuredInterval, maxAge)
 }
 
 // SetOnConnect registers a callback invoked after a successful upstream connection.
@@ -467,6 +499,21 @@ func (a *activeMCP) ListResources(ctx context.Context) (*mcp.ListResourcesResult
 	return a.manager.ListResources(ctx)
 }
 
+// StatefulOutputSchema exposes the upstream's 2025-session outputSchema for a
+// served tool (see MCPManager.StatefulOutputSchema).
+func (a *activeMCP) StatefulOutputSchema(served string) (any, bool) {
+	return a.manager.StatefulOutputSchema(served)
+}
+
+// NegotiatedProtocolVersion returns the protocol version negotiated by the
+// discovery session, or "" before the first successful connect.
+func (a *activeMCP) NegotiatedProtocolVersion() string {
+	if info := a.manager.mcp.ProtocolInfo(); info != nil {
+		return info.ProtocolVersion
+	}
+	return ""
+}
+
 func (man *MCPManager) registerCallbacks() func() {
 	man.logger.Debug("registering callbacks", "upstream mcp server", man.mcp.ID())
 	// the notification handler registers before Connect so it is wired into
@@ -489,6 +536,7 @@ func (man *MCPManager) registerCallbacks() func() {
 		}
 	})
 	return func() {
+		man.newSession = true
 		man.mcp.OnConnectionLost(func(err error) {
 			man.logger.Warn("connection lost, clearing session for reconnect", "upstream mcp server", man.mcp.ID(), "error", err)
 			_ = man.mcp.Disconnect()
@@ -602,7 +650,22 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 					man.recordBackendError(span, toolErr)
 					man.logger.ErrorContext(ctx, "tool conflict detected", "upstream mcp server", man.mcp.ID(), "error", toolErr)
 				} else {
+					needsLegacy := man.needsLegacyListing()
+					legacySchemas := man.statefulOutputSchemas
+					switch {
+					case !needsLegacy:
+						legacySchemas = nil
+						man.legacyNextListing = time.Time{}
+						man.legacyBackoff = newLegacyBackoff(man.configuredInterval, man.legacyMaxAge)
+					case man.legacyListingDue(event, len(toAdd) > 0 || len(toRemove) > 0):
+						legacySchemas = man.fetchStatefulOutputSchemas(ctx)
+					}
+					man.newSession = false
 					man.toolsLock.Lock()
+					statefulChanged := needsLegacy != man.legacyListed ||
+						!reflect.DeepEqual(man.statefulOutputSchemas, legacySchemas)
+					man.statefulOutputSchemas = legacySchemas
+					man.legacyListed = needsLegacy
 					man.tools = fetched
 					numberOfTools = len(fetched)
 					man.toolsMap = make(map[string]*mcp.Tool, len(fetched))
@@ -636,7 +699,10 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 					// rebuilds freshFetchServers.
 					if len(toAdd) == 0 && len(toRemove) == 0 {
 						metaAfter := man.mcp.ToolsCacheMetadata()
-						if metaBefore.TTLMs != metaAfter.TTLMs || metaBefore.CacheScope != metaAfter.CacheScope {
+						// so does a change in the 2025 definitions the stateful
+						// protocol cache serves
+						if metaBefore.TTLMs != metaAfter.TTLMs || metaBefore.CacheScope != metaAfter.CacheScope ||
+							statefulChanged {
 							man.gatewayServer.NotifyMetadataChanged()
 						}
 					}
@@ -851,6 +917,11 @@ func (man *MCPManager) adjustTickerFromTTL() {
 			ttlInterval = max(time.Duration(ttlMs)*time.Millisecond, DefaultTickerInterval)
 		}
 	}
+	// a 2025 listing is only refreshed on a poll, so a long TTL must not
+	// outlast its max age
+	if man.needsLegacyListing() {
+		ttlInterval = min(ttlInterval, max(man.legacyMaxAge, DefaultTickerInterval))
+	}
 	if ttlInterval != man.tickerInterval {
 		man.logger.Info("adjusting poll interval from upstream TTL", "upstream", man.mcp.ID(), "ttlMs", ttlMs, "interval", ttlInterval)
 		man.tickerInterval = ttlInterval
@@ -899,6 +970,110 @@ func (man *MCPManager) findToolConflicts(mcpTools []GatewayTool) error {
 	}
 
 	return nil
+}
+
+// legacyToolLister is the optional MCP capability to list tools over a 2025
+// session (see MCPServer.ListToolsLegacy).
+type legacyToolLister interface {
+	ListToolsLegacy(ctx context.Context) (*mcp.ListToolsResult, error)
+}
+
+// legacyListTimeout bounds the extra 2025 listing so a slow upstream cannot
+// stall the manage loop.
+const legacyListTimeout = 30 * time.Second
+
+// DefaultLegacyToolsMaxAge is the default for how long a 2025 listing is
+// served before it is listed again.
+const DefaultLegacyToolsMaxAge = 5 * time.Minute
+
+// newLegacyBackoff paces retries of a failed 2025 listing with jitter, capped
+// at the max age (plus jitter) so a failing upstream is retried about that often.
+// Listings are only attempted on the manager's poll, so retries start at the
+// poll interval.
+func newLegacyBackoff(pollInterval, maxAge time.Duration) wait.Backoff {
+	return wait.Backoff{
+		Duration: min(pollInterval, maxAge),
+		Factor:   2,
+		Jitter:   0.1,
+		Steps:    10, // effectively unlimited if we cap it
+		Cap:      maxAge,
+	}
+}
+
+// legacyListingDue reports whether this tools fetch should list over 2025.
+// a known listing is refreshed early when the 2026 tool set changes, on
+// list_changed, or on a new upstream session, since any of these can change
+// the 2025 definitions; otherwise it is refreshed once older than the max
+// age. a failed listing is retried after its backoff.
+func (man *MCPManager) legacyListingDue(event eventType, toolSetChanged bool) bool {
+	if man.statefulOutputSchemas != nil &&
+		(toolSetChanged || event == eventTypeToolNotification || man.newSession) {
+		return true
+	}
+	return !man.now().Before(man.legacyNextListing)
+}
+
+// needsLegacyListing reports whether the upstream's catalog was listed over a
+// 2026-07-28 (or later) session while it also serves the stateful (2025)
+// route, so 2025 clients need the tool definitions of a 2025 session.
+func (man *MCPManager) needsLegacyListing() bool {
+	if _, ok := man.mcp.(legacyToolLister); !ok {
+		return false
+	}
+	info := man.mcp.ProtocolInfo()
+	if info == nil || info.ProtocolVersion < protocol.Version2026 {
+		return false
+	}
+	return slices.ContainsFunc(man.mcp.SupportedVersions(), func(v string) bool {
+		return v < protocol.Version2026
+	})
+}
+
+// fetchStatefulOutputSchemas lists the upstream over a 2025 session and maps
+// each served tool name to its 2025 outputSchema, and schedules the next
+// listing. Returns nil on failure, so the broker falls back to dropping
+// outputSchema for these tools until a retry succeeds. a schema that fails
+// the output-schema checks the 2026 listing gets is omitted.
+func (man *MCPManager) fetchStatefulOutputSchemas(ctx context.Context) map[string]any {
+	ctx, cancel := context.WithTimeout(ctx, legacyListTimeout)
+	defer cancel()
+	res, err := man.mcp.(legacyToolLister).ListToolsLegacy(ctx)
+	if err != nil {
+		retry := man.legacyBackoff.Step()
+		man.legacyNextListing = man.now().Add(retry)
+		man.logger.WarnContext(ctx, "failed to list tools over a 2025 session; 2025 clients get no outputSchema for this upstream",
+			"upstream mcp server", man.mcp.ID(), "retryIn", retry, "error", err)
+		return nil
+	}
+	man.legacyBackoff = newLegacyBackoff(man.configuredInterval, man.legacyMaxAge)
+	man.legacyNextListing = man.now().Add(man.legacyMaxAge)
+	schemas := make(map[string]any, len(res.Tools))
+	for _, t := range res.Tools {
+		if t == nil {
+			continue
+		}
+		schema := t.OutputSchema
+		if errs := ValidateOutputSchema(schema); len(errs) > 0 {
+			man.logger.WarnContext(ctx, "invalid outputSchema on a 2025 session; omitted for 2025 clients",
+				"upstream mcp server", man.mcp.ID(), "tool", t.Name, "errors", errs)
+			schema = nil
+		}
+		schemas[prefixedName(man.mcp.GetPrefix(), t.Name)] = schema
+	}
+	return schemas
+}
+
+// StatefulOutputSchema returns the outputSchema the upstream advertises for a
+// served tool on a 2025 session. known is false when no 2025 listing is
+// available for this upstream (or the tool is absent from it).
+func (man *MCPManager) StatefulOutputSchema(served string) (schema any, known bool) {
+	man.toolsLock.RLock()
+	defer man.toolsLock.RUnlock()
+	if man.statefulOutputSchemas == nil {
+		return nil, false
+	}
+	schema, known = man.statefulOutputSchemas[served]
+	return schema, known
 }
 
 // getTools return the existing, and new tools. Must only be called from the Start() event loop.
