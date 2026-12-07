@@ -121,7 +121,7 @@ func TestFetchResources_SkipConditions(t *testing.T) {
 	b.mcpServers["erroring"] = erroringUpstream
 
 	result := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result)
+	b.FetchResources(context.Background(), false, result)
 
 	assert.Equal(t, []string{"ui://good_good.html"}, resourceURIs(result))
 }
@@ -146,7 +146,7 @@ func TestFetchResources_ConcurrentFanOut(t *testing.T) {
 
 	result := &mcp.ListResourcesResult{}
 	start := time.Now()
-	b.FetchResources(context.Background(), result)
+	b.FetchResources(context.Background(), false, result)
 	elapsed := time.Since(start)
 
 	assert.Equal(t, []string{"ui://fast_fast.html"}, resourceURIs(result))
@@ -167,7 +167,7 @@ func TestFetchResources_OnlyUIRewrittenOthersUntouched(t *testing.T) {
 	b.mcpServers["mixed"] = connectedResourceUpstream(t, config.MCPServer{Name: "mixed", Prefix: "mx_"}, ts)
 
 	result := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result)
+	b.FetchResources(context.Background(), false, result)
 
 	assert.ElementsMatch(t, []string{"ui://mx_template.html", "https://example.com/doc.html"}, resourceURIs(result))
 }
@@ -187,7 +187,7 @@ func TestFetchResources_FollowsPagination(t *testing.T) {
 	b.mcpServers["paged"] = connectedResourceUpstream(t, config.MCPServer{Name: "paged", Prefix: "pg_"}, ts)
 
 	result := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result)
+	b.FetchResources(context.Background(), false, result)
 
 	assert.Len(t, result.Resources, 2, "all pages should be merged, pagination is followed")
 	assert.ElementsMatch(t, []string{"ui://pg_a.html", "ui://pg_b.html"}, resourceURIs(result))
@@ -207,7 +207,7 @@ func (n *nilResultServer) ListResources(context.Context) (*mcp.ListResourcesResu
 // not just this request.
 func TestFetchResourcesFromServer_NilResult(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &nilResultServer{}, "pfx")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &nilResultServer{}, "pfx")
 
 	require.NoError(t, err)
 	assert.Nil(t, resources)
@@ -221,7 +221,7 @@ func TestFetchResourcesFromServer_NilResultWithMock(t *testing.T) {
 	mock := &mockActiveServer{}
 	mock.returnNilResources = true
 
-	resources, err := b.fetchResourcesFromServer(context.Background(), mock, "my_prefix")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), mock, "my_prefix")
 
 	require.NoError(t, err, "nil result should not cause error")
 	assert.Nil(t, resources, "nil result should return nil resource slice")
@@ -245,7 +245,7 @@ func TestFetchResources_AllUpstreamsSkipped(t *testing.T) {
 	b.mcpServers["badprefix"] = connectedResourceUpstream(t, config.MCPServer{Name: "badprefix", Prefix: "Bad-Prefix!"}, badPrefix)
 
 	result := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result)
+	b.FetchResources(context.Background(), false, result)
 
 	// result.Resources must be empty slice [], not nil. If nil, JSON marshals as {"resources":null},
 	// violating MCP spec which expects {"resources":[]}.
@@ -268,13 +268,13 @@ func TestFetchResources_CachedResultNotMutated(t *testing.T) {
 
 	// First call
 	result1 := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result1)
+	b.FetchResources(context.Background(), false, result1)
 	assert.Equal(t, []string{"ui://pfx_template.html"}, resourceURIs(result1))
 
 	// Second call should return the same URI, not pfx_pfx_template.html
 	// (which would happen if we mutated the cached SDK result in-place).
 	result2 := &mcp.ListResourcesResult{}
-	b.FetchResources(context.Background(), result2)
+	b.FetchResources(context.Background(), false, result2)
 	assert.Equal(t, []string{"ui://pfx_template.html"}, resourceURIs(result2), "repeated call must not double-prefix cached URIs")
 }
 
@@ -318,7 +318,7 @@ func (m *mixedServer) ListResources(context.Context) (*mcp.ListResourcesResult, 
 // which could happen if we filtered them out instead of appending.
 func TestFetchResourcesFromServer_PreservesNilEntries(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &nilSliceServer{}, "pfx_")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &nilSliceServer{}, "pfx_")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 3)
@@ -335,7 +335,7 @@ func TestFetchResourcesFromServer_PreservesNilEntries(t *testing.T) {
 // ui://pfx_host/template.html (no credentials visible to clients).
 func TestFetchResourcesFromServer_StripsCredentials(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &credServer{}, "pfx_")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &credServer{}, "pfx_")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
@@ -348,7 +348,7 @@ func TestFetchResourcesFromServer_StripsCredentials(t *testing.T) {
 // requirement that only ui:// URIs are rewritten.
 func TestFetchResourcesFromServer_MalformedAndNonUIPassThrough(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &mixedServer{}, "pfx_")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &mixedServer{}, "pfx_")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 3)
@@ -374,7 +374,7 @@ func (s *separatorTestServer) ListResources(context.Context) (*mcp.ListResources
 // Prefix "fast_slow" should produce "fast_slow_template.html", not "fast_slowtemplate.html".
 func TestFetchResourcesFromServer_SeparatorInjectedForPrefix(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "fast_slow")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "fast_slow")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
@@ -387,7 +387,7 @@ func TestFetchResourcesFromServer_SeparatorInjectedForPrefix(t *testing.T) {
 // Prefix "fast_slow_" should produce "fast_slow_template.html", not "fast_slow__template.html".
 func TestFetchResourcesFromServer_NoDoubleSeparator(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "fast_slow_")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "fast_slow_")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
@@ -399,7 +399,7 @@ func TestFetchResourcesFromServer_NoDoubleSeparator(t *testing.T) {
 // prefix doesn't inject a separator. Empty prefix + template.html = template.html.
 func TestFetchResourcesFromServer_EmptyPrefixNoSeparator(t *testing.T) {
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), &separatorTestServer{}, "")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
@@ -420,7 +420,7 @@ func TestFetchResourcesFromServer_SeparatorWithNonUIURI(t *testing.T) {
 	}
 
 	b := newResourcesTestBroker(5 * time.Second)
-	resources, err := b.fetchResourcesFromServer(context.Background(), mock, "my_prefix")
+	resources, _, err := b.fetchResourcesFromServer(context.Background(), mock, "my_prefix")
 
 	require.NoError(t, err)
 	require.Len(t, resources, 1)

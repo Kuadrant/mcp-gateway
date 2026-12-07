@@ -972,39 +972,58 @@ var ErrPageLimitExceeded = errors.New("list pages exceeded")
 // pagination cannot extend discovery past a fixed deadline.
 const listFetchTimeout = 30 * time.Second
 
-// listAllPrompts fetches every prompt page, following NextCursor. The
-// returned result carries all prompts plus the shortest TTLMs (an
-// uncacheable page makes the whole listing uncacheable, like
-// AggregateCache) and the final page's CacheScope; nil prompts are
-// preserved.
-func (up *MCPServer) listAllPrompts(ctx context.Context, session *mcp.ClientSession) (*mcp.ListPromptsResult, error) {
+// listAllPages follows NextCursor until exhausted or MaxListPages is hit.
+// add appends one page to the accumulator and returns its NextCursor; cache
+// exposes a result's hints, merged across pages with the shortest TTLMs (an
+// uncacheable page makes the whole listing uncacheable, like AggregateCache)
+// and private winning over public.
+func listAllPages[R any](ctx context.Context, upstream, method string,
+	fetch func(ctx context.Context, cursor string) (*R, error),
+	add func(acc, page *R) string,
+	cache func(*R) *mcp.Cacheable,
+) (*R, error) {
 	ctx, cancel := context.WithTimeout(ctx, listFetchTimeout)
 	defer cancel()
-	var result mcp.ListPromptsResult
+	var result R
+	cursor := ""
 	for page := 0; ; page++ {
 		if page >= MaxListPages {
-			return nil, fmt.Errorf("%w: prompts/list from upstream %q exceeded %d pages", ErrPageLimitExceeded, up.Name, MaxListPages)
+			return nil, fmt.Errorf("%w: %s from upstream %q exceeded %d pages", ErrPageLimitExceeded, method, upstream, MaxListPages)
 		}
-		res, err := session.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: result.NextCursor})
+		res, err := fetch(ctx, cursor)
 		if err != nil {
 			return nil, err
 		}
 		if res == nil {
 			return &result, nil
 		}
-		result.Prompts = append(result.Prompts, res.Prompts...)
-		result.NextCursor = res.NextCursor
+		cursor = add(&result, res)
+		acc, pg := cache(&result), cache(res)
 		if page == 0 {
-			result.TTLMs = res.TTLMs
-			result.CacheScope = res.CacheScope
+			*acc = *pg
 		} else {
-			result.TTLMs = minTTLMs(result.TTLMs, res.TTLMs)
-			result.CacheScope = mergeCacheScopes(result.CacheScope, res.CacheScope)
+			acc.TTLMs = minTTLMs(acc.TTLMs, pg.TTLMs)
+			acc.CacheScope = mergeCacheScopes(acc.CacheScope, pg.CacheScope)
 		}
-		if res.NextCursor == "" {
+		if cursor == "" {
 			return &result, nil
 		}
 	}
+}
+
+// listAllPrompts fetches every prompt page; nil prompts are preserved.
+func (up *MCPServer) listAllPrompts(ctx context.Context, session *mcp.ClientSession) (*mcp.ListPromptsResult, error) {
+	return listAllPages(ctx, up.Name, "prompts/list",
+		func(ctx context.Context, cursor string) (*mcp.ListPromptsResult, error) {
+			return session.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
+		},
+		func(acc, page *mcp.ListPromptsResult) string {
+			acc.Prompts = append(acc.Prompts, page.Prompts...)
+			acc.NextCursor = page.NextCursor
+			return page.NextCursor
+		},
+		func(r *mcp.ListPromptsResult) *mcp.Cacheable { return &r.Cacheable },
+	)
 }
 
 // listAllTools is the tools counterpart of listAllPrompts.
@@ -1050,28 +1069,17 @@ func (up *MCPServer) listAllTools(ctx context.Context, session *mcp.ClientSessio
 
 // listAllResources is the resources counterpart of listAllPrompts.
 func (up *MCPServer) listAllResources(ctx context.Context, session *mcp.ClientSession) (*mcp.ListResourcesResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, listFetchTimeout)
-	defer cancel()
-	var result mcp.ListResourcesResult
-	for page := 0; ; page++ {
-		if page >= MaxListPages {
-			return nil, fmt.Errorf("%w: resources/list from upstream %q exceeded %d pages", ErrPageLimitExceeded, up.Name, MaxListPages)
-		}
-		res, err := session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: result.NextCursor})
-		if err != nil {
-			return nil, err
-		}
-		// Re-use the accumulated NextCursor: pages that return no
-		// resources do not clear progress.
-		if res == nil {
-			return &result, nil
-		}
-		result.Resources = append(result.Resources, res.Resources...)
-		result.NextCursor = res.NextCursor
-		if res.NextCursor == "" {
-			return &result, nil
-		}
-	}
+	return listAllPages(ctx, up.Name, "resources/list",
+		func(ctx context.Context, cursor string) (*mcp.ListResourcesResult, error) {
+			return session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+		},
+		func(acc, page *mcp.ListResourcesResult) string {
+			acc.Resources = append(acc.Resources, page.Resources...)
+			acc.NextCursor = page.NextCursor
+			return page.NextCursor
+		},
+		func(r *mcp.ListResourcesResult) *mcp.Cacheable { return &r.Cacheable },
+	)
 }
 
 // ListPrompts retrieves the list of available prompts from the upstream MCP server

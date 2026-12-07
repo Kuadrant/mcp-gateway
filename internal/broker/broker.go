@@ -537,7 +537,7 @@ func (m *mcpBrokerImpl) filteringMiddleware() mcp.Middleware {
 				if extra := req.GetExtra(); extra != nil {
 					headers = extra.Header
 				}
-				m.FetchResources(ctx, resourcesResult)
+				m.FetchResources(ctx, isStatelessProtocol(headers), resourcesResult)
 				m.FilterResources(ctx, headers, resourcesResult)
 			}
 
@@ -938,10 +938,17 @@ func (m *mcpBrokerImpl) ValidateAllServers() StatusResponse {
 // upstream, each with its own timeout, so one slow or down server doesn't
 // add its latency to every other server's contribution. A failing upstream
 // is logged and excluded; it never fails the overall request.
-func (m *mcpBrokerImpl) FetchResources(ctx context.Context, result *mcp.ListResourcesResult) {
+//
+// for stateless (2026) clients only 2026-capable upstreams contribute and
+// the result carries ttlMs/cacheScope aggregated across them. upstream
+// result _meta is deliberately dropped: it is per-server and has no merged
+// meaning.
+func (m *mcpBrokerImpl) FetchResources(ctx context.Context, stateless bool, result *mcp.ListResourcesResult) {
 	m.mcpLock.RLock()
+	ids := make([]config.UpstreamMCPID, 0, len(m.mcpServers))
 	servers := make([]upstream.ActiveMCPServer, 0, len(m.mcpServers))
-	for _, srv := range m.mcpServers {
+	for id, srv := range m.mcpServers {
+		ids = append(ids, id)
 		servers = append(servers, srv)
 	}
 	m.mcpLock.RUnlock()
@@ -955,9 +962,10 @@ func (m *mcpBrokerImpl) FetchResources(ctx context.Context, result *mcp.ListReso
 
 	var mu sync.Mutex
 	allResources := make([]*mcp.Resource, 0)
+	var contributing []upstream.CacheMetadata
 
 	g, gCtx := errgroup.WithContext(ctx)
-	for _, srv := range servers {
+	for i, srv := range servers {
 		cfg := srv.Config()
 
 		if !srv.SupportsResources() {
@@ -971,15 +979,20 @@ func (m *mcpBrokerImpl) FetchResources(ctx context.Context, result *mcp.ListReso
 			m.logger.Error("skipping resources/list for server with invalid prefix", "server", srv.MCPName(), "prefix", cfg.Prefix)
 			continue
 		}
+		if stateless && !m.ServerSupportsVersion(ids[i], protocol.Version2026) {
+			continue
+		}
 
 		g.Go(func() error {
-			resources, err := m.fetchResourcesFromServer(gCtx, srv, cfg.Prefix)
+			resources, meta, err := m.fetchResourcesFromServer(gCtx, srv, cfg.Prefix)
 			if err != nil {
 				m.logger.Error("failed to fetch resources", "server", srv.MCPName(), "error", err)
 				return nil // graceful degradation: log and exclude, don't fail the request
 			}
+			meta.UserSpecificList = cfg.UserSpecificList
 			mu.Lock()
 			allResources = append(allResources, resources...)
+			contributing = append(contributing, meta)
 			mu.Unlock()
 			return nil
 		})
@@ -988,12 +1001,16 @@ func (m *mcpBrokerImpl) FetchResources(ctx context.Context, result *mcp.ListReso
 
 	span.SetAttributes(attribute.Int("mcp.resources.resources_fetched", len(allResources)))
 	result.Resources = allResources
+	if stateless {
+		result.TTLMs, result.CacheScope = m.handler2026.AggregateCache(contributing)
+	}
 }
 
 // fetchResourcesFromServer fetches and prefix-rewrites one upstream's
 // resource list, bounded by userSpecificFetchTimeout (the broker's existing
-// per-upstream fetch timeout, shared with FetchUserSpecificTools).
-func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstream.ActiveMCPServer, prefix string) ([]*mcp.Resource, error) {
+// per-upstream fetch timeout, shared with FetchUserSpecificTools). it also
+// returns the upstream's cache hints for aggregation.
+func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstream.ActiveMCPServer, prefix string) ([]*mcp.Resource, upstream.CacheMetadata, error) {
 	ctx, span := brokerTracer().Start(ctx, "broker.resources.fetch-server",
 		trace.WithAttributes(
 			attribute.String("mcp.server.name", srv.MCPName()),
@@ -1007,15 +1024,10 @@ func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstre
 	result, err := srv.ListResources(fetchCtx)
 	if err != nil {
 		mcpotel.SpanError(span, err, err.Error())
-		return nil, err
+		return nil, upstream.CacheMetadata{}, err
 	}
 	if result == nil {
-		return nil, nil
-	}
-
-	if result.NextCursor != "" {
-		m.logger.Debug("upstream resources/list response is paginated, only the first page is returned",
-			"server", srv.MCPName(), "nextCursor", result.NextCursor)
+		return nil, upstream.CacheMetadata{}, nil
 	}
 
 	out := make([]*mcp.Resource, 0, len(result.Resources))
@@ -1030,7 +1042,7 @@ func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstre
 	}
 
 	span.SetAttributes(attribute.Int("mcp.resources.resources_count", len(out)))
-	return out, nil
+	return out, upstream.CacheMetadata{TTLMs: result.TTLMs, CacheScope: result.CacheScope}, nil
 }
 
 // IsReady reports whether the broker can serve traffic. Disabled servers are

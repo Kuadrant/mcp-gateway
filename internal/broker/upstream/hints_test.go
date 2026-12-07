@@ -393,3 +393,68 @@ func TestStoreToolHints_LateHarvestMergesNotReplaces(t *testing.T) {
 	_, okB := up.GetToolHints("up_beta")
 	require.True(t, okB, "late harvest after commit must keep its own hint")
 }
+
+// TestListAllResources_MergesPageCacheHints: resources/list pages merge
+// cache hints like the prompts and tools walks.
+func TestListAllResources_MergesPageCacheHints(t *testing.T) {
+	pages := map[string]map[string]any{
+		"": {
+			"resources":  []map[string]any{{"name": "one", "uri": "ui://one.html"}},
+			"nextCursor": "page2",
+			"ttlMs":      60000,
+			"cacheScope": CacheScopePublic,
+		},
+		"page2": {
+			"resources":  []map[string]any{{"name": "two", "uri": "ui://two.html"}},
+			"ttlMs":      30000,
+			"cacheScope": CacheScopePrivate,
+		},
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Cursor string `json:"cursor"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "paged-resources")
+		var result any = map[string]any{}
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{
+				"protocolVersion": "2025-03-26",
+				"serverInfo":      map[string]any{"name": "paged-resources", "version": "1.0"},
+				"capabilities":    map[string]any{"resources": map[string]any{}},
+			}
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case "resources/list":
+			result = pages[req.Params.Cursor]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer ts.Close()
+
+	up := NewUpstreamMCP(&config.MCPServer{Name: "paged-resources", URL: ts.URL, Prefix: "pr_"}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, up.Connect(ctx, func() {}))
+	defer func() { _ = up.Disconnect() }()
+
+	result, err := up.ListResources(ctx)
+	require.NoError(t, err)
+	require.Len(t, result.Resources, 2, "all resources across the pages must be listed")
+	require.Equal(t, 30000, result.TTLMs, "shorter page TTL wins")
+	require.Equal(t, CacheScopePrivate, result.CacheScope, "private page keeps the merged listing private")
+}
