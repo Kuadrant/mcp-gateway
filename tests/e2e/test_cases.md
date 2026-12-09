@@ -376,7 +376,7 @@
 
 ### [HTTPS] [Full,CACertBundle] Wrong CA fails, rotation to correct CA recovers
 
-- When an MCPGatewayExtension has `caCertBundleRef` set with a wrong CA, tools should not appear for a TLS server whose certificate is signed by a different CA. After rotating the CA bundle secret to the correct CA, the controller re-validates, rewrites the config, and the broker rebuilds its trust pool. Tools should appear after propagation.
+- When an MCPGatewayExtension has `caCertBundleRef` set with a wrong CA, tools should not appear for a TLS server whose certificate is signed by a different CA, and the broker `/status` entry for that server should be not ready with an x509 certificate verification error in its message, proving TLS is the cause. After rotating the CA bundle secret to the correct CA, the controller re-validates, rewrites the config, and the broker rebuilds its trust pool. Tools should appear after propagation.
 - **Nightly / on-demand only** (`[Full]` tag).
 
 ### [HTTPS] [Full,CACertBundle] Invalid CA bundle secret — MCPGatewayExtension reports error
