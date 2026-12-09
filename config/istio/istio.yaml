@@ -6,5 +6,7 @@ spec:
   version: v1.26.3
   namespace: istio-system
   values:
+    global:
+      hub: mirror.gcr.io/istio
     pilot:
       autoscaleEnabled: false

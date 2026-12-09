@@ -34,21 +34,18 @@ print-ci-node-image-tag: # print the content-hash tag for the baked CI node imag
 print-ci-node-image: # print the fully qualified baked CI node image ref
 	@echo "$(CI_NODE_IMAGE):$$(./utils/ci-node-image-hash.sh)"
 
-# istiod/proxyv2 track the Istio CR (spec.version), redis tracks its
-# deployment manifest, everything else tracks the pinned make variables, so
-# versions have a single source of truth. image repos are pinned here:
-# istiod/proxyv2 repos come from the sail operator's version mapping, the
-# sail operator repo from its helm chart values, metallb and cert-manager
-# repos from their pinned install manifests. requires docker buildx.
+# read the Istio hub and version and the Redis image from their manifests
 .PHONY: ci-node-image-build
 ci-node-image-build: ## Bake e2e infra and test server images into a kind node image
 	@set -e; \
 	istio_version="$$(awk '$$1 == "version:" { print $$2; exit }' config/istio/istio.yaml)"; \
 	test -n "$$istio_version" || { echo "ERROR: could not read spec.version from config/istio/istio.yaml"; exit 1; }; \
+	istio_hub="$$(awk '$$1 == "hub:" { print $$2; exit }' config/istio/istio.yaml)"; \
+	test -n "$$istio_hub" || { echo "ERROR: could not read spec.values.global.hub from config/istio/istio.yaml"; exit 1; }; \
 	redis_image="$$(awk '$$1 == "image:" { print $$2; exit }' config/mcp-gateway/overlays/mcp-system/redis-deployment.yaml)"; \
 	test -n "$$redis_image" || { echo "ERROR: could not read image from config/mcp-gateway/overlays/mcp-system/redis-deployment.yaml"; exit 1; }; \
-	refs="gcr.io/istio-release/pilot:$${istio_version#v} \
-		gcr.io/istio-release/proxyv2:$${istio_version#v} \
+	refs="$$istio_hub/pilot:$${istio_version#v} \
+		$$istio_hub/proxyv2:$${istio_version#v} \
 		quay.io/sail-dev/sail-operator:$(SAIL_VERSION) \
 		quay.io/jetstack/cert-manager-controller:v$(CERT_MANAGER_VERSION) \
 		quay.io/jetstack/cert-manager-cainjector:v$(CERT_MANAGER_VERSION) \

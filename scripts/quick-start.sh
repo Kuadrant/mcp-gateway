@@ -78,10 +78,11 @@ output "Step 2: Install Gateway API CRDs and Istio (Gateway API provider)"
 
 kubectl apply -k "${REPO}/config/gateway-api?ref=${GIT_REF}"
 
-helm repo add istio https://istio-release.storage.googleapis.com/charts
+helm repo add istio https://blob.istio.io/istio-release/charts --force-update
 helm repo update istio
 helm upgrade --install istio-base istio/base -n istio-system --create-namespace --wait
-helm upgrade --install istiod istio/istiod -n istio-system --wait
+helm upgrade --install istiod istio/istiod -n istio-system --wait \
+  --set global.hub=mirror.gcr.io/istio
 
 output "Step 3: Create the Gateway and NodePort service"
 
