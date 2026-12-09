@@ -104,6 +104,8 @@ mcpGatewayExtension:
 # created and owned automatically by the controller at runtime, in the
 # MCPGatewayExtension's own namespace. It allows ingress on ports 8080 and
 # 50051 only from the target Gateway's namespace, so it is not templated here.
+# Keep this disabled when kuadrant-operator installs the chart: it creates its
+# own controller NetworkPolicy in its namespace.
 networkPolicy:
   enabled: false
 
