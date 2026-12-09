@@ -67,9 +67,9 @@ When an MCP Developer runs a server behind the gateway, they want to know what a
 
 **Cover:**
 
-- Drain never closes backend sessions that remain valid; the replacement pod keeps using them, so the server sees no `DELETE` on a routine rollout
+- Drain never closes backend sessions that remain valid; the replacement pod keeps using them, so a routine rollout ends none of the server's sessions
 - Tools that routinely run longer than `spec.drain.deadlineSeconds` may lose their response during a rollout; either keep them inside the deadline or ask the platform engineer to raise it
-- Edge case: sessions abandoned by a pod that is killed, or by a client that disconnects without terminating, are only reclaimed by the server's own idle timeout. The `go-sdk` default `SessionTimeout` of zero never closes them, so servers should set one
+- Edge case: until the hairpin `DELETE` reaches the upstream (#1363), every legacy session the gateway stops using is only reclaimed by the server's own idle timeout, whether it expired, its pod was killed, or its client disconnected without terminating. The `go-sdk` default `SessionTimeout` of zero never closes them, so servers should set one
 
 ## Security Architecture (`docs/design/security-architecture.md`)
 

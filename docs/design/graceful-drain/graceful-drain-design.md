@@ -30,7 +30,7 @@ Add an explicit lifecycle state to the broker/router process — `serving`, `dra
 
 ## Non-Goals
 
-- **Durable cleanup of backend sessions owned by a departing pod.** Declined in #1363: replaying an upstream `DELETE` from another process requires that session's credentials, and persisting per-user credentials for later replay is a security trade the gateway should not make. Legacy sessions fall back to Redis TTL and the upstream's own session timeout.
+- **Durable cleanup of backend sessions owned by a departing pod.** Declined in #1363: replaying an upstream `DELETE` from another process requires that session's credentials, and persisting per-user credentials for later replay is a security trade the gateway should not make. Legacy sessions are left to Redis TTL and the upstream's own session timeout. As #1363 now records, that timeout is the only upstream cleanup there is today: the timer's hairpin `DELETE` is answered by the broker and never reaches the upstream.
 - **Live session migration.** Reusing a backend session ID from Redis is not the same problem as transferring an active SDK transport or an in-flight request.
 - **Zero client-visible errors.** See [What this cannot promise](#what-this-cannot-promise).
 - **Configurable replica count.** `replicas` is hardcoded to `int32(1)` (`replicas := int32(1)` in `internal/controller/broker_router.go`) with no field in `api/v1`. Out of scope here.
@@ -279,7 +279,7 @@ None. The lifecycle state is process-local and deliberately not persisted: it de
 | `preStop` + drain exceeds grace period | Pod killed mid-drain | Grace period computed from the same budget constants, so the process cannot outspend it |
 | Endpoint removal slower than `drainPropagationDelay` | Requests hit a terminating pod; ext_proc fails closed; local 5xx | Not eliminated. New sessions get a retryable error instead of a reset; existing sessions still route. Mitigated by raising the delay, not by the grace period |
 | Node drain or eviction | Same as rollout, but no replacement pod is ready | Drain still bounded and clean; the window is an outage regardless |
-| Crash or SIGKILL | Nothing runs | Nothing runs. Backend sessions leak to Redis TTL and upstream timeout, per #1363 |
+| Crash or SIGKILL | Nothing runs | Nothing runs. Backend sessions are left to Redis TTL and the upstream's own timeout, the same as every legacy session today (#1363) |
 | Upstream slow during teardown | Broker shutdown could block unboundedly | Bounded by `brokerDrainTimeout` (#1390) |
 
 ## Security Considerations
