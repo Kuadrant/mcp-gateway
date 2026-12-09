@@ -104,4 +104,24 @@ explicit_private_host=$(render test-release \
     | "$YQ" eval 'select(.kind == "MCPGatewayExtension") | .spec.privateHost' -)
 assert_eq "$explicit_private_host" "https://custom-gateway:443" "explicit privateHost override is preserved"
 
+# kuadrant-operator installs this chart as release "mcp-gateway" and creates the
+# controller NetworkPolicy itself, matching on the Deployment name, the
+# controller container and its metrics port (Kuadrant/kuadrant-operator#2443)
+umbrella=$(render mcp-gateway \
+    --namespace kuadrant-system \
+    --set mcpGatewayExtension.create=false \
+    --set gateway.create=false)
+
+controller_deployment=$(printf '%s\n' "$umbrella" | "$YQ" eval 'select(.kind == "Deployment") | .metadata.name' -)
+assert_eq "$controller_deployment" "mcp-gateway-controller" "controller Deployment name"
+
+controller_container=$(printf '%s\n' "$umbrella" | "$YQ" eval 'select(.kind == "Deployment") | .spec.template.spec.containers[0].name' -)
+assert_eq "$controller_container" "mcp-controller" "controller container name"
+
+metrics_port=$(printf '%s\n' "$umbrella" | "$YQ" eval 'select(.kind == "Deployment") | .spec.template.spec.containers[0].ports[] | select(.name == "metrics") | .containerPort' -)
+assert_eq "$metrics_port" "8082" "controller metrics port"
+
+network_policies=$(printf '%s\n' "$umbrella" | "$YQ" eval 'select(.kind == "NetworkPolicy") | .metadata.name' -)
+assert_eq "$network_policies" "" "controller NetworkPolicy is not rendered by default"
+
 echo "PASS: chart and CRD rendering checks passed"
