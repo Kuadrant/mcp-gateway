@@ -58,14 +58,15 @@ kubectl get crd gateways.gateway.networking.k8s.io
 
 ```bash
 # Add Istio Helm repository
-helm repo add istio https://istio-release.storage.googleapis.com/charts
+helm repo add istio https://blob.istio.io/istio-release/charts --force-update
 helm repo update
 
 # Install Istio base components
 helm install istio-base istio/base -n istio-system --create-namespace --wait
 
 # Install Istio control plane
-helm install istiod istio/istiod -n istio-system --wait
+helm install istiod istio/istiod -n istio-system --wait \
+  --set global.hub=mirror.gcr.io/istio
 
 # Verify Istio installation
 kubectl get pods -n istio-system

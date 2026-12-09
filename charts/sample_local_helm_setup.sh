@@ -45,10 +45,11 @@ fi
 
 kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.3.0/standard-install.yaml
 
-helm repo add istio https://istio-release.storage.googleapis.com/charts
+helm repo add istio https://blob.istio.io/istio-release/charts --force-update
 helm repo update
 helm upgrade --install istio-base istio/base -n istio-system --create-namespace --wait
-helm upgrade --install istiod istio/istiod -n istio-system --wait
+helm upgrade --install istiod istio/istiod -n istio-system --wait \
+  --set global.hub=mirror.gcr.io/istio
 
 # Create gateway namespace for the Gateway resource
 kubectl create namespace gateway-system --dry-run=client -o yaml | kubectl apply -f -
