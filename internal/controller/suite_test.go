@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -42,6 +43,30 @@ var (
 	testMgr           manager.Manager
 	testIndexedClient client.Client // manager's client with field indexes for reconciler
 )
+
+type liveReadGuardClient struct {
+	client.Client
+	guardHTTPRoutes bool
+}
+
+func (c liveReadGuardClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.Gateway); ok {
+		return errors.New("cached Gateway Get: use DirectAPIReader")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c liveReadGuardClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	switch list.(type) {
+	case *gatewayv1.GatewayList:
+		return errors.New("cached Gateway List: use DirectAPIReader")
+	case *gatewayv1.HTTPRouteList:
+		if c.guardHTTPRoutes && (&client.ListOptions{}).ApplyOptions(opts).Namespace == "" {
+			return errors.New("cached HTTPRoute List in registration controller must specify a namespace")
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
 
 func TestControllers(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -91,7 +116,7 @@ var _ = BeforeSuite(func() {
 	// create a manager to set up field indexes
 	testMgr, err = ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
-		Cache:  CacheOptions(),
+		Cache:  CacheOptions(true),
 		Metrics: metricsserver.Options{
 			BindAddress: "0", // disable metrics
 		},

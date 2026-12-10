@@ -21,7 +21,7 @@
 
 | **Field** | **Type** | **Required** | **Description** |
 |-----------|----------|:------------:|-----------------|
-| `targetRef` | [TargetReference](#targetreference) | Yes | An HTTPRoute that points to a backend MCP server. The controller discovers the backend service from this HTTPRoute and configures the broker to federate its tools |
+| `targetRef` | [TargetReference](#targetreference) | Yes | An HTTPRoute that points to a backend MCP server. The controller labels and caches it by default and uses it to configure the broker to federate the backend's tools |
 | `prefix` | String | No | Prefix added to all federated tools from referenced servers. Avoids naming conflicts when aggregating tools from multiple sources (e.g. `server1_search` and `server2_search`). Must match `^[a-z0-9][a-z0-9_]*$`. Immutable once set |
 | `path` | String | No | URL path where the MCP server endpoint is exposed. Default: `/mcp` |
 | `credentialRef` | [SecretReference](#secretreference) | No | Reference to a Secret containing static authentication credentials used exclusively by the broker for tool discovery and session management. Never injected into client `tools/call` requests. The Secret must have the label `mcp.kuadrant.io/secret=true`. Mutually exclusive with `oauth2ClientCredentials` |
@@ -41,7 +41,13 @@
 | `group` | String | No | Group of the target resource. Default: `gateway.networking.k8s.io` |
 | `kind` | String | No | Kind of the target resource. Default: `HTTPRoute` |
 | `name` | String | Yes | Name of the target HTTPRoute |
-| `namespace` | String | No | Namespace of the target resource. Defaults to same namespace |
+| `namespace` | String | No | The controller always looks up the HTTPRoute in the MCPServerRegistration's namespace. Cross-namespace routes are unsupported |
+
+When the controller adds the `mcp.kuadrant.io/httproute=true` cache label to a
+target route, it also sets `mcp.kuadrant.io/httproute-label-added: "true"`.
+After a registration is deleted or publishes a spec change, the controller
+removes the label and marker from routes it marked that no active registration
+targets. Routes with a cache label supplied by the user keep their label.
 
 ## SecretReference
 
@@ -135,6 +141,7 @@ spec:
 |----------------|-----------------|
 | `mcp.kuadrant.io/guardrails-config-ids` | Comma-separated list of NeMo Guardrails config IDs applied to this server in addition to the global `configIDs` set in the gateway guardrails Secret. Requires `mcp.kuadrant.io/guardrails-ref` on the MCPGatewayExtension — without it, the server is set to `NotReady` with reason `GatewayGuardrailsNotConfigured`. Per-server IDs are additive and cannot remove global policies. An empty value, or one with only commas and whitespace, also sets the server to `NotReady` with reason `GatewayGuardrailsNotConfigured`; remove the annotation instead of emptying it |
 | `mcp.kuadrant.io/legacy-tools-max-age` | For a server listed over `2026-07-28` that also serves `2025-11-25`, how long the tools listed over a 2025 session are served to 2025 clients before they are listed again on the next poll of the server, as a Go duration such as `10m`. Overrides the broker's `--legacy-tools-max-age` (default `5m`) for this server. A server whose tools TTL is longer is polled about this often instead, and never more often than once a minute. The listing is also refreshed earlier when the server's tools change or it reconnects. An invalid or non-positive value is ignored and the broker default applies. Changing this annotation reconnects the server, so its tools are briefly removed and re-added |
+| `mcp.kuadrant.io/disable-httproute-cache` | Set to `"true"` to leave the target route's labels as they are and recheck it every 30 seconds. The controller reads an unlabeled target from the Kubernetes API. If the route already has `mcp.kuadrant.io/httproute=true`, it stays cached until that label is removed |
 
 ## MCPServerRegistrationStatus
 

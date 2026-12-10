@@ -75,7 +75,9 @@ const (
 	conditionReasonGatewayGuardrailsNotConfigured = "GatewayGuardrailsNotConfigured"
 
 	// ManagedGuardrailsAnnotation is the annotation for the guardrails config IDs
-	ManagedGuardrailsAnnotation = "mcp.kuadrant.io/guardrails-config-ids"
+	ManagedGuardrailsAnnotation     = "mcp.kuadrant.io/guardrails-config-ids"
+	disableHTTPRouteCacheAnnotation = "mcp.kuadrant.io/disable-httproute-cache"
+	httpRouteLabelAddedAnnotation   = "mcp.kuadrant.io/httproute-label-added"
 
 	// LegacyToolsMaxAgeAnnotation overrides the broker's --legacy-tools-max-age
 	// for this server, as a Go duration such as "10m"
@@ -87,6 +89,7 @@ const (
 	// guardrailsUnresolvedRequeueTime polls for the gateway config write, which
 	// may land without an MCPGatewayExtension change event
 	guardrailsUnresolvedRequeueTime = 10 * time.Second
+	httpRouteRequeueTime            = 30 * time.Second
 )
 
 var errGatewayGuardrailsUnresolved = errors.New("guardrails configuration not yet resolved")
@@ -105,8 +108,8 @@ type ServerInfo struct {
 // MCPServerConfigReaderWriter adds and removes MCPServers to the config
 type MCPServerConfigReaderWriter interface {
 	UpsertMCPServer(ctx context.Context, server config.MCPServer, namespaceName types.NamespacedName) error
-	// RemoveMCPServer removes a server from all config secrets cluster-wide
-	RemoveMCPServer(ctx context.Context, serverName string) error
+	// RemoveMCPServer removes a server from config secrets outside keepNamespaces
+	RemoveMCPServer(ctx context.Context, serverName string, keepNamespaces ...string) error
 	// GatewayGuardrailsResolved reports whether gateway-level guardrails have
 	// been written to the config secret
 	GatewayGuardrailsResolved(ctx context.Context, namespaceName types.NamespacedName) (bool, error)
@@ -127,8 +130,6 @@ type MCPReconciler struct {
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes/status,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get
-
-// TODO: consider making targetRef immutable since changing it is not currently handled
 
 // Reconcile reconciles both MCPServerRegistration and MCPVirtualServer resources
 func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -153,6 +154,9 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 					return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 				}
 				return ctrl.Result{}, fmt.Errorf("failed to update HTTPRoute status during deletion: %w", err)
+			}
+			if err := r.releaseUnusedHTTPRoutes(ctx, mcpsr.Namespace); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to release unused HTTPRoutes: %w", err)
 			}
 			controllerutil.RemoveFinalizer(mcpsr, mcpGatewayFinalizer)
 			if err := r.Update(ctx, mcpsr); err != nil {
@@ -180,8 +184,13 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 		}
 	}
-	logger.Info("main reconcile logic starting for", "mcpregistrationname", mcpsr.Name)
+	logger.V(1).Info("main reconcile logic starting for", "mcpregistrationname", mcpsr.Name)
 
+	skipRouteLabel := mcpsr.Annotations[disableHTTPRouteCacheAnnotation] == "true"
+	pollRoute := ctrl.Result{}
+	if skipRouteLabel {
+		pollRoute.RequeueAfter = httpRouteRequeueTime
+	}
 	// get the HTTPRoute and gateway(s) this MCPServerRegistration targets
 	targetRoute, err := r.getTargetHTTPRoute(ctx, mcpsr)
 	if err != nil {
@@ -192,12 +201,36 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
 		}
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: httpRouteRequeueTime}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("reconcile failed %w", err)
 	}
-	logger.Info("target route found ", "mcpregistrationname", targetRoute.Name)
+	if value, hasLabel := targetRoute.Labels[labelHTTPRoute]; !skipRouteLabel && value != labelHTTPRouteValue {
+		patch := client.MergeFromWithOptions(targetRoute.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		if targetRoute.Labels == nil {
+			targetRoute.Labels = make(map[string]string)
+		}
+		targetRoute.Labels[labelHTTPRoute] = labelHTTPRouteValue
+		if !hasLabel {
+			if targetRoute.Annotations == nil {
+				targetRoute.Annotations = make(map[string]string)
+			}
+			targetRoute.Annotations[httpRouteLabelAddedAnnotation] = "true"
+		}
+		if err := r.Patch(ctx, targetRoute, patch); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
+			}
+			// an unlabeled route sends no events, so poll it rather than skip the checks below
+			logger.Error(err, "failed to label target HTTPRoute, polling it instead", "route", targetRoute.Name)
+			pollRoute.RequeueAfter = httpRouteRequeueTime
+		}
+	}
+	logger.V(1).Info("target route found ", "mcpregistrationname", targetRoute.Name)
 
 	// find gateways that have accepted the httproute
-	validGateways, err := r.findValidGatewaysForMCPServer(ctx, targetRoute)
+	validGateways, missingGateway, err := r.findValidGatewaysForMCPServer(ctx, targetRoute)
 	if err != nil {
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, err.Error()); err != nil {
 			if apierrors.IsConflict(err) {
@@ -209,20 +242,22 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		return ctrl.Result{}, fmt.Errorf("reconcile failed %w", err)
 	}
 
-	// no valid gateways found, exit with error
+	if missingGateway {
+		pollRoute.RequeueAfter = httpRouteRequeueTime
+	}
+
+	// wait for a Gateway to accept the route
 	if len(validGateways) == 0 {
-		err := fmt.Errorf("no valid gateways for httproute")
-		logger.Error(err, "failed to find any valid gateways", "route", targetRoute)
-		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, err.Error()); err != nil {
+		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, "no valid gateways for httproute"); err != nil {
 			if apierrors.IsConflict(err) {
 				// don't log these as they are just noise
 				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
 		}
-		return ctrl.Result{}, fmt.Errorf("reconcile failed %w", err)
+		return pollRoute, nil
 	}
-	logger.Info("valid gateways discovered ", "total", len(validGateways), "mcpregistrationname", mcpsr.Name)
+	logger.V(1).Info("valid gateways discovered ", "total", len(validGateways), "mcpregistrationname", mcpsr.Name)
 	// check for valid MCPGatewayExtension
 	validNamespaces := []string{}
 	var validExts []*mcpv1.MCPGatewayExtension
@@ -269,7 +304,7 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			}
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
+		return pollRoute, nil
 	}
 
 	if len(validNamespaces) == 0 {
@@ -279,9 +314,8 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
 		}
-		return ctrl.Result{}, nil
+		return pollRoute, nil
 	}
-
 	if err := r.checkPrefixConflict(ctx, mcpsr, validNamespaces); err != nil {
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonPrefixConflict, err.Error()); err != nil {
 			if apierrors.IsConflict(err) {
@@ -289,11 +323,11 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 			}
 			return ctrl.Result{}, fmt.Errorf("reconcile failed: status update failed %w", err)
 		}
-		return ctrl.Result{}, nil
+		return pollRoute, nil
 	}
 
 	if err := requireGatewayGuardrails(validExts, parseGuardrailsConfigIDs(mcpsr.Annotations)); err != nil {
-		return r.rejectForGuardrails(ctx, mcpsr, err, ctrl.Result{})
+		return r.rejectForGuardrails(ctx, mcpsr, err, pollRoute)
 	}
 	if err := r.requireResolvedGatewayGuardrails(ctx, validExts); err != nil {
 		if errors.Is(err, errGatewayGuardrailsUnresolved) {
@@ -328,6 +362,15 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		}
 	}
 
+	if hasUnpublishedSpecChange(mcpsr) {
+		if err := r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr), validNamespaces...); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.releaseUnusedHTTPRoutes(ctx, mcpsr.Namespace); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to release unused HTTPRoutes: %w", err)
+		}
+	}
+
 	// config written, set status to ready
 	if mcpsr.Spec.State == mcpv1.ServerStateDisabled {
 		if err := r.updateStatus(ctx, mcpsr, false, conditionReasonDisabled, "server is disabled"); err != nil {
@@ -352,8 +395,7 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		return ctrl.Result{}, fmt.Errorf("reconcile failed: HTTPRoute status update failed %w", err)
 	}
 
-	return reconcile.Result{}, nil
-
+	return pollRoute, nil
 }
 
 // TODO: share this format with the broker package
@@ -363,6 +405,15 @@ func mcpServerName(mcp *mcpv1.MCPServerRegistration) string {
 		mcp.Namespace,
 		mcp.Name,
 	)
+}
+
+func hasUnpublishedSpecChange(mcpsr *mcpv1.MCPServerRegistration) bool {
+	// The initial spec cannot have left config for an earlier target.
+	if mcpsr.Generation <= 1 {
+		return false
+	}
+	ready := meta.FindStatusCondition(mcpsr.Status.Conditions, "Ready")
+	return ready == nil || ready.ObservedGeneration != mcpsr.Generation || !holdsHTTPRoute(mcpsr)
 }
 
 // rejectForGuardrails withdraws the server from every config and marks the
@@ -474,13 +525,15 @@ func mcpServerRegistrationPredicate() predicate.Predicate {
 			if e.ObjectOld == nil || e.ObjectNew == nil {
 				return true
 			}
-			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
 				return true
 			}
-			for _, key := range []string{ManagedGuardrailsAnnotation, LegacyToolsMaxAgeAnnotation} {
-				oldVal, oldOK := e.ObjectOld.GetAnnotations()[key]
-				newVal, newOK := e.ObjectNew.GetAnnotations()[key]
-				if oldOK != newOK || oldVal != newVal {
+			oldAnnotations, newAnnotations := e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()
+			for _, key := range [...]string{ManagedGuardrailsAnnotation, disableHTTPRouteCacheAnnotation, LegacyToolsMaxAgeAnnotation} {
+				oldValue, oldOK := oldAnnotations[key]
+				newValue, newOK := newAnnotations[key]
+				if oldOK != newOK || oldValue != newValue {
 					return true
 				}
 			}
@@ -489,10 +542,12 @@ func mcpServerRegistrationPredicate() predicate.Predicate {
 	}
 }
 
-// findValidGatewaysForMCPServer returns the gateways the httproute targeted by the MCPServerRegistration is the child of
-func (r *MCPReconciler) findValidGatewaysForMCPServer(ctx context.Context, targetHTTPRoute *gatewayv1.HTTPRoute) ([]*gatewayv1.Gateway, error) {
+// findValidGatewaysForMCPServer returns the route's accepted Gateways and reports
+// whether any of those parents could not be found.
+func (r *MCPReconciler) findValidGatewaysForMCPServer(ctx context.Context, targetHTTPRoute *gatewayv1.HTTPRoute) ([]*gatewayv1.Gateway, bool, error) {
 	logger := logf.FromContext(ctx).WithName("findValidGatewaysForMCPServer")
 	var validGateways = []*gatewayv1.Gateway{}
+	var missingGateway bool
 	if len(targetHTTPRoute.Status.Parents) > 0 {
 		// lets fetch the parents that are valid
 		for _, parent := range targetHTTPRoute.Status.Parents {
@@ -505,19 +560,19 @@ func (r *MCPReconciler) findValidGatewaysForMCPServer(ctx context.Context, targe
 				pg, err := r.getTargetGatewaysFromParentRef(ctx, pr)
 				if err != nil {
 					if apierrors.IsNotFound(err) {
-						// log but continue we will handle no gateways found later
-						logger.Error(err, "failed to find parent for httproute")
+						missingGateway = true
+						logger.V(1).Info("parent Gateway not found", "gateway", pr.Name, "namespace", *pr.Namespace)
 						continue
 					}
 					//unexpected error
-					return validGateways, fmt.Errorf("unexpected error getting gateway from httproute %w", err)
+					return nil, false, fmt.Errorf("unexpected error getting gateway from httproute %w", err)
 				}
 				// as this httproute was accepted by the gateway lets add it valid gateways
 				validGateways = append(validGateways, pg)
 			}
 		}
 	}
-	return validGateways, nil
+	return validGateways, missingGateway, nil
 }
 
 func (r *MCPReconciler) getTargetHTTPRoute(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration) (*gatewayv1.HTTPRoute, error) {
@@ -525,7 +580,7 @@ func (r *MCPReconciler) getTargetHTTPRoute(ctx context.Context, mcpsr *mcpv1.MCP
 	logger := logf.FromContext(ctx).WithValues("method", "getTargetHTTPRoute")
 	logger.V(1).Info("httproute target ", "namespacename ", namespaceName)
 	targetRoute := &gatewayv1.HTTPRoute{}
-	if err := r.Get(ctx, namespaceName, targetRoute); err != nil {
+	if err := getResourceFromCacheOrAPI(ctx, r.Client, r.DirectAPIReader, namespaceName, targetRoute); err != nil {
 		return nil, fmt.Errorf("failed to get targeted httproute %w", err)
 	}
 	return targetRoute, nil
@@ -535,7 +590,7 @@ func (r *MCPReconciler) getTargetHTTPRoute(ctx context.Context, mcpsr *mcpv1.MCP
 func (r *MCPReconciler) getTargetGatewaysFromParentRef(ctx context.Context, parent *gatewayv1.ParentReference) (*gatewayv1.Gateway, error) {
 	namespaceName := types.NamespacedName{Namespace: string(*parent.Namespace), Name: string(parent.Name)}
 	g := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, namespaceName, g); err != nil {
+	if err := r.DirectAPIReader.Get(ctx, namespaceName, g); err != nil {
 		return nil, fmt.Errorf("failed to get parent gateway for httproute: %w", err)
 	}
 	return g, nil
@@ -553,7 +608,7 @@ func (r *MCPReconciler) resolveValidNamespaces(ctx context.Context, mcpsr *mcpv1
 	if err != nil {
 		return nil
 	}
-	validGateways, err := r.findValidGatewaysForMCPServer(ctx, targetRoute)
+	validGateways, _, err := r.findValidGatewaysForMCPServer(ctx, targetRoute)
 	if err != nil {
 		return nil
 	}
@@ -1014,30 +1069,81 @@ func pruneProgrammed(e *gatewayv1.RouteParentStatus) (drop bool) {
 }
 
 func (r *MCPReconciler) updateHTTPRouteStatus(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration, mcpRefs []gatewayv1.ParentReference) error {
-	targetRef := mcpsr.Spec.TargetRef
-
-	if targetRef.Kind != "HTTPRoute" {
+	if mcpsr.Spec.TargetRef.Kind != "HTTPRoute" {
 		return nil
 	}
 
-	httpRoute := &gatewayv1.HTTPRoute{}
-	err := r.Get(ctx, types.NamespacedName{
-		Name:      targetRef.Name,
-		Namespace: targetRouteNamespace(mcpsr),
-	}, httpRoute)
+	httpRoute, err := r.getTargetHTTPRoute(ctx, mcpsr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to get HTTPRoute: %w", err)
+		return err
 	}
 
-	parents := desiredRouteParents(httpRoute.Status.Parents, httpRoute.Namespace, httpRoute.Generation, metav1.Now(), mcpRefs)
-	if equality.Semantic.DeepEqual(httpRoute.Status.Parents, parents) {
+	return r.updateHTTPRouteParents(ctx, httpRoute, mcpRefs)
+}
+
+func (r *MCPReconciler) updateHTTPRouteParents(ctx context.Context, route *gatewayv1.HTTPRoute, mcpRefs []gatewayv1.ParentReference) error {
+	parents := desiredRouteParents(route.Status.Parents, route.Namespace, route.Generation, metav1.Now(), mcpRefs)
+	if equality.Semantic.DeepEqual(route.Status.Parents, parents) {
 		return nil
 	}
-	httpRoute.Status.Parents = parents
-	return r.Status().Update(ctx, httpRoute)
+	route.Status.Parents = parents
+	return r.Status().Update(ctx, route)
+}
+
+func (r *MCPReconciler) releaseUnusedHTTPRoutes(ctx context.Context, namespace string) error {
+	routes := &gatewayv1.HTTPRouteList{}
+	if err := r.List(ctx, routes, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+
+nextRoute:
+	for i := range routes.Items {
+		cached := &routes.Items[i]
+		if cached.Labels[labelManagedBy] == labelManagedByValue {
+			continue
+		}
+
+		registrations := &mcpv1.MCPServerRegistrationList{}
+		indexKey := httpRouteIndexValue(namespace, cached.Name)
+		if err := r.List(ctx, registrations, client.MatchingFields{HTTPRouteIndex: indexKey}); err != nil {
+			return err
+		}
+		for j := range registrations.Items {
+			if registrations.Items[j].DeletionTimestamp.IsZero() {
+				continue nextRoute
+			}
+		}
+
+		// deletion can have just updated the route status, so read the current version
+		route := &gatewayv1.HTTPRoute{}
+		if err := r.DirectAPIReader.Get(ctx, client.ObjectKeyFromObject(cached), route); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if route.Labels[labelManagedBy] == labelManagedByValue || route.Labels[labelHTTPRoute] != labelHTTPRouteValue {
+			continue
+		}
+		if err := r.updateHTTPRouteParents(ctx, route, nil); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if route.Annotations[httpRouteLabelAddedAnnotation] == "true" {
+			patch := client.MergeFromWithOptions(route.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			delete(route.Labels, labelHTTPRoute)
+			delete(route.Annotations, httpRouteLabelAddedAnnotation)
+			if err := client.IgnoreNotFound(r.Patch(ctx, route, patch)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // setNotReady marks mcpsr not ready and releases its HTTPRoute status
@@ -1063,7 +1169,7 @@ func (r *MCPReconciler) releaseHTTPRouteStatus(ctx context.Context, mcpsr *mcpv1
 
 func (r *MCPReconciler) routeHeldByOtherRegistration(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration) (bool, error) {
 	registrations := &mcpv1.MCPServerRegistrationList{}
-	indexKey := httpRouteIndexValue(targetRouteNamespace(mcpsr), mcpsr.Spec.TargetRef.Name)
+	indexKey := httpRouteIndexValue(mcpsr.Namespace, mcpsr.Spec.TargetRef.Name)
 	if err := r.List(ctx, registrations, client.MatchingFields{HTTPRouteIndex: indexKey}); err != nil {
 		return false, fmt.Errorf("failed to list MCPServerRegistrations targeting HTTPRoute: %w", err)
 	}
@@ -1099,13 +1205,6 @@ func holdsHTTPRoute(mcpsr *mcpv1.MCPServerRegistration) bool {
 		(ready.Status == metav1.ConditionTrue || ready.Reason == conditionReasonDisabled)
 }
 
-func targetRouteNamespace(mcpsr *mcpv1.MCPServerRegistration) string {
-	if mcpsr.Spec.TargetRef.Namespace != "" {
-		return mcpsr.Spec.TargetRef.Namespace
-	}
-	return mcpsr.Namespace
-}
-
 func (r *MCPReconciler) updateStatus(
 	ctx context.Context,
 	mcpsr *mcpv1.MCPServerRegistration,
@@ -1118,6 +1217,7 @@ func (r *MCPReconciler) updateStatus(
 		Status:             metav1.ConditionFalse,
 		Reason:             reason,
 		Message:            message,
+		ObservedGeneration: mcpsr.Generation,
 		LastTransitionTime: metav1.Now(),
 	}
 
@@ -1134,7 +1234,8 @@ func (r *MCPReconciler) updateStatus(
 			if cond.Status == condition.Status {
 				condition.LastTransitionTime = cond.LastTransitionTime
 			}
-			if cond.Status != condition.Status || cond.Reason != condition.Reason || cond.Message != condition.Message {
+			if cond.Status != condition.Status || cond.Reason != condition.Reason || cond.Message != condition.Message ||
+				cond.ObservedGeneration != condition.ObservedGeneration {
 				statusChanged = true
 			}
 			mcpsr.Status.Conditions[i] = condition
@@ -1219,11 +1320,7 @@ func setupIndexMCPRegistrationToHTTPRoute(ctx context.Context, indexer client.Fi
 		mcpsr := rawObj.(*mcpv1.MCPServerRegistration)
 		targetRef := mcpsr.Spec.TargetRef
 		if targetRef.Kind == "HTTPRoute" {
-			namespace := targetRef.Namespace
-			if namespace == "" {
-				namespace = mcpsr.Namespace
-			}
-			return []string{httpRouteIndexValue(namespace, targetRef.Name)}
+			return []string{httpRouteIndexValue(mcpsr.Namespace, targetRef.Name)}
 		}
 		return []string{}
 	}); err != nil {
@@ -1342,69 +1439,39 @@ func (r *MCPReconciler) findMCPServerRegistrationsForSecret(ctx context.Context,
 	return requests
 }
 
-// findMCPServerRegistrationsForMCPGatewayExtension finds all MCPServerRegistrations whose HTTPRoutes
-// are attached to the Gateway targeted by the given MCPGatewayExtension. When an MCPGatewayExtension
-// changes (created, updated, deleted), the associated MCPServerRegistrations need to be reconciled
-// to ensure their config is written to the correct namespaces.
+// findMCPServerRegistrationsForMCPGatewayExtension finds registrations whose cached
+// HTTPRoute attaches to the extension's Gateway. Registrations with uncached routes
+// poll them or wait for their own events.
 func (r *MCPReconciler) findMCPServerRegistrationsForMCPGatewayExtension(ctx context.Context, obj client.Object) []reconcile.Request {
 	mcpExt := obj.(*mcpv1.MCPGatewayExtension)
 	logger := logf.FromContext(ctx).WithValues("MCPGatewayExtension", mcpExt.Name, "namespace", mcpExt.Namespace)
-
-	// get the gateway this extension targets
-	gatewayNamespace := mcpExt.Spec.TargetRef.Namespace
-	if gatewayNamespace == "" {
-		gatewayNamespace = mcpExt.Namespace
-	}
-	gateway := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, types.NamespacedName{
-		Name:      mcpExt.Spec.TargetRef.Name,
-		Namespace: gatewayNamespace,
-	}, gateway); err != nil {
-		if !apierrors.IsNotFound(err) {
-			logger.Error(err, "Failed to get Gateway for MCPGatewayExtension")
-		}
-		return nil
+	gateway := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: mcpExt.Spec.TargetRef.Name, Namespace: mcpExt.Spec.TargetRef.Namespace}}
+	if gateway.Namespace == "" {
+		gateway.Namespace = mcpExt.Namespace
 	}
 
-	// find all HTTPRoutes that have this gateway as a parent
-	httpRouteList := &gatewayv1.HTTPRouteList{}
-	if err := r.List(ctx, httpRouteList); err != nil {
-		logger.Error(err, "Failed to list HTTPRoutes")
+	registrations := &mcpv1.MCPServerRegistrationList{}
+	if err := r.List(ctx, registrations); err != nil {
+		logger.Error(err, "Failed to list MCPServerRegistrations for MCPGatewayExtension")
 		return nil
 	}
 
 	var requests []reconcile.Request
-	for _, httpRoute := range httpRouteList.Items {
-		// check if this HTTPRoute references the gateway
-		for _, parentRef := range httpRoute.Spec.ParentRefs {
-			parentNs := httpRoute.Namespace
-			if parentRef.Namespace != nil {
-				parentNs = string(*parentRef.Namespace)
+	for i := range registrations.Items {
+		registration := &registrations.Items[i]
+		routeKey := types.NamespacedName{Namespace: registration.Namespace, Name: registration.Spec.TargetRef.Name}
+		route := &gatewayv1.HTTPRoute{}
+		if err := r.Get(ctx, routeKey, route); err != nil {
+			if !apierrors.IsNotFound(err) {
+				logger.Error(err, "Failed to get HTTPRoute for MCPServerRegistration", "HTTPRoute", routeKey)
 			}
-			if string(parentRef.Name) == gateway.Name && parentNs == gateway.Namespace {
-				// find MCPServerRegistrations targeting this HTTPRoute
-				indexKey := httpRouteIndexValue(httpRoute.Namespace, httpRoute.Name)
-				mcpsrList := &mcpv1.MCPServerRegistrationList{}
-				if err := r.List(ctx, mcpsrList, client.MatchingFields{HTTPRouteIndex: indexKey}); err != nil {
-					logger.Error(err, "Failed to list MCPServerRegistrations for HTTPRoute",
-						"HTTPRoute", httpRoute.Name, "namespace", httpRoute.Namespace)
-					continue
-				}
-				for _, mcpsr := range mcpsrList.Items {
-					logger.V(1).Info("Enqueueing MCPServerRegistration due to MCPGatewayExtension change",
-						"MCPServerRegistration", mcpsr.Name, "namespace", mcpsr.Namespace)
-					requests = append(requests, reconcile.Request{
-						NamespacedName: types.NamespacedName{
-							Name:      mcpsr.Name,
-							Namespace: mcpsr.Namespace,
-						},
-					})
-				}
-				break
-			}
+			continue
+		}
+		if slices.ContainsFunc(route.Spec.ParentRefs, func(ref gatewayv1.ParentReference) bool {
+			return parentRefMatchesGateway(ref, gateway, route.Namespace)
+		}) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(registration)})
 		}
 	}
-
-	logger.V(1).Info("Found MCPServerRegistrations for MCPGatewayExtension", "count", len(requests))
 	return requests
 }

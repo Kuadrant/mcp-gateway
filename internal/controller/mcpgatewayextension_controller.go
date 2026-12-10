@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +42,7 @@ import (
 
 const (
 	mcpGatewayFinalizer = "mcp.kuadrant.io/finalizer"
+	gatewayRequeueTime  = 30 * time.Second
 	// gatewayIndexKey is the index used to improve look up of mcpgatewayextensions related to a gateway
 	gatewayIndexKey  = "spec.targetRef.gateway"
 	refGrantIndexKey = "spec.from.ref"
@@ -124,7 +124,6 @@ type MCPGatewayExtensionReconciler struct {
 	BrokerRouterLogLevel          string
 	Shutdown                      func()
 	envoyFilterUnavailable        atomic.Bool
-	envoyFilterDiscovery          apiResourceDiscovery
 	restartOnEnvoyFilterAvailable bool
 	supportsRuleNames             bool
 }
@@ -142,7 +141,7 @@ type MCPGatewayExtensionReconciler struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=networking.istio.io,resources=envoyfilters,verbs=get;list;watch;create;update;delete
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;patch;update;delete
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,resourceNames=httproutes.gateway.networking.k8s.io,verbs=get
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=create;delete;get;list;patch;update;watch
 
@@ -152,17 +151,24 @@ func (r *MCPGatewayExtensionReconciler) Reconcile(ctx context.Context, req ctrl.
 	if err := r.Get(ctx, req.NamespacedName, mcpExt); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	r.log.Info("reconciling mcpgatewayextension", "name", mcpExt.Name)
+	r.log.Debug("reconciling mcpgatewayextension", "name", mcpExt.Name)
 
 	if !mcpExt.DeletionTimestamp.IsZero() {
 		return r.handleDeletion(ctx, mcpExt)
 	}
 
 	if added, err := r.ensureFinalizer(ctx, mcpExt); added || err != nil {
-		return ctrl.Result{}, err
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: gatewayRequeueTime}, nil
 	}
 
-	return r.reconcileActive(ctx, mcpExt)
+	result, err := r.reconcileActive(ctx, mcpExt)
+	if err == nil && result.RequeueAfter == 0 {
+		result.RequeueAfter = gatewayRequeueTime
+	}
+	return result, err
 }
 
 func (r *MCPGatewayExtensionReconciler) handleDeletion(ctx context.Context, mcpExt *mcpv1.MCPGatewayExtension) (ctrl.Result, error) {
@@ -554,7 +560,7 @@ const GatewayListenerConditionType gatewayv1.ListenerConditionType = "MCPGateway
 func (r *MCPGatewayExtensionReconciler) updateGatewayListenerStatus(ctx context.Context, mcpExt *mcpv1.MCPGatewayExtension, gateway *gatewayv1.Gateway, listenerConfig *ListenerConfig) error {
 	// get fresh copy of gateway to avoid conflicts
 	freshGateway := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(gateway), freshGateway); err != nil {
+	if err := r.DirectAPIReader.Get(ctx, client.ObjectKeyFromObject(gateway), freshGateway); err != nil {
 		return fmt.Errorf("failed to get gateway for status update: %w", err)
 	}
 
@@ -620,7 +626,7 @@ func (r *MCPGatewayExtensionReconciler) removeGatewayListenerStatus(ctx context.
 	}
 
 	gateway := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, client.ObjectKey{
+	if err := r.DirectAPIReader.Get(ctx, client.ObjectKey{
 		Namespace: gatewayNamespace,
 		Name:      mcpExt.Spec.TargetRef.Name,
 	}, gateway); err != nil {
@@ -662,7 +668,7 @@ func (r *MCPGatewayExtensionReconciler) removeGatewayListenerStatus(ctx context.
 
 func (r *MCPGatewayExtensionReconciler) gatewayTarget(ctx context.Context, target mcpv1.MCPGatewayExtensionTargetReference) (*gatewayv1.Gateway, error) {
 	g := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: target.Namespace, Name: target.Name}, g); err != nil {
+	if err := r.DirectAPIReader.Get(ctx, client.ObjectKey{Namespace: target.Namespace, Name: target.Name}, g); err != nil {
 		// return NotFound errors unwrapped so caller can check with apierrors.IsNotFound
 		if apierrors.IsNotFound(err) {
 			return nil, err
@@ -680,8 +686,8 @@ func mcpExtToGatewayIndexValue(mext mcpv1.MCPGatewayExtension) string {
 	return fmt.Sprintf("%s/%s", mext.Spec.TargetRef.Namespace, mext.Spec.TargetRef.Name)
 }
 
-func gatewayToMCPExtIndexValue(g gatewayv1.Gateway) string {
-	return fmt.Sprintf("%s/%s", g.Namespace, g.Name)
+func gatewayToMCPExtIndexValue(g *gatewayv1.Gateway) string {
+	return g.Namespace + "/" + g.Name
 }
 
 func refGrantToMCPExtIndexValue(r gatewayv1beta1.ReferenceGrant) string {
@@ -711,29 +717,11 @@ func setupIndexExtensionToGateway(ctx context.Context, indexer client.FieldIndex
 func (r *MCPGatewayExtensionReconciler) listMCPGatewayExtsForGateway(ctx context.Context, g *gatewayv1.Gateway) (*mcpv1.MCPGatewayExtensionList, error) {
 	mcpGatewayExtList := &mcpv1.MCPGatewayExtensionList{}
 	if err := r.List(ctx, mcpGatewayExtList,
-		client.MatchingFields{gatewayIndexKey: gatewayToMCPExtIndexValue(*g)},
+		client.MatchingFields{gatewayIndexKey: gatewayToMCPExtIndexValue(g)},
 	); err != nil {
 		return mcpGatewayExtList, err
 	}
 	return mcpGatewayExtList, nil
-}
-
-func (r *MCPGatewayExtensionReconciler) enqueueMCPGatewayExtForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
-	gateway, ok := obj.(*gatewayv1.Gateway)
-	requests := []reconcile.Request{}
-	if !ok {
-		return requests
-	}
-	mcpGatewayExtList, err := r.listMCPGatewayExtsForGateway(ctx, gateway)
-	if err != nil {
-		// just log as this is adhering to the EnqueueRequestsFromMapFunc signature
-		r.log.Error("failed to list existing mcpgatewayextension for gateway", "error", err, "gateway", gateway)
-		return requests
-	}
-	for _, ext := range mcpGatewayExtList.Items {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&ext)})
-	}
-	return requests
 }
 
 // setupIndexExtensionToReferenceGrant creates an index for ReferenceGrants allowing cross-namespace references
@@ -895,7 +883,7 @@ func (r *MCPGatewayExtensionReconciler) reconcileEnvoyFilter(ctx context.Context
 	}
 
 	existingEnvoyFilter := &istionetv1alpha3.EnvoyFilter{}
-	err = r.Get(ctx, client.ObjectKeyFromObject(envoyFilter), existingEnvoyFilter)
+	err = getResourceWithLabel(ctx, r.Client, r.DirectAPIReader, client.ObjectKeyFromObject(envoyFilter), existingEnvoyFilter, labelManagedBy, labelManagedByValue)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.log.Info("creating envoy filter", "namespace", envoyFilter.Namespace, "name", envoyFilter.Name)
@@ -950,12 +938,8 @@ func managedLabelsDiff(existing, desired map[string]string) string {
 
 func (r *MCPGatewayExtensionReconciler) deleteEnvoyFilter(ctx context.Context, mcpExt *mcpv1.MCPGatewayExtension) error {
 	name, namespace := envoyFilterNameAndNamespace(mcpExt)
-	envoyFilter := &istionetv1alpha3.EnvoyFilter{}
-	if err := r.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, envoyFilter); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to get envoy filter for cleanup: %w", err)
+	envoyFilter := &istionetv1alpha3.EnvoyFilter{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 	}
 
 	r.log.Info("deleting envoy filter", "namespace", namespace, "name", name)
@@ -993,7 +977,7 @@ func (r *MCPGatewayExtensionReconciler) enqueueMCPGatewayExtForEnvoyFilter(_ con
 }
 
 // SetupWithManager sets up the controller.
-func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
+func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, envoyFilterInstalled bool) error {
 	r.log = slog.New(logr.ToSlogHandler(mgr.GetLogger()))
 	r.supportsRuleNames = supportsHTTPRouteRuleNames(ctx, mgr.GetAPIReader(), r.log)
 	if err := setupIndexExtensionToGateway(ctx, mgr.GetFieldIndexer()); err != nil {
@@ -1004,15 +988,8 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 		return fmt.Errorf("failed to setup manager %w", err)
 	}
 
-	istioDiscovery, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
-	if err != nil {
-		return fmt.Errorf("failed to create Kubernetes discovery client: %w", err)
-	}
-	r.envoyFilterDiscovery = istioDiscovery
-	if err := r.refreshEnvoyFilterAvailability(); err != nil {
-		return err
-	}
-	if r.envoyFilterUnavailable.Load() {
+	r.envoyFilterUnavailable.Store(!envoyFilterInstalled)
+	if !envoyFilterInstalled {
 		if r.Shutdown == nil {
 			return fmt.Errorf("controller shutdown callback is required when the EnvoyFilter CRD is unavailable")
 		}
@@ -1020,7 +997,6 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 		r.log.Warn("Istio EnvoyFilter CRD not found; skipping EnvoyFilter watch and reconciliation")
 	}
 
-	// enqueue mcpgateway extensions when the gateway changes
 	// enqueue when reference grants change
 	controller := ctrl.NewControllerManagedBy(mgr).
 		For(&mcpv1.MCPGatewayExtension{}).
@@ -1029,7 +1005,6 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&gatewayv1.HTTPRoute{}).
 		Owns(&networkingv1.NetworkPolicy{}).
-		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.enqueueMCPGatewayExtForGateway)).
 		Watches(&gatewayv1beta1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.enqueueMCPGatewayExtForReferenceGrant))
 
 	crdHandler := handler.TypedFuncs[*apiextensionsv1.CustomResourceDefinition, reconcile.Request]{
@@ -1073,7 +1048,7 @@ func (r *MCPGatewayExtensionReconciler) SetupWithManager(ctx context.Context, mg
 	}
 	controller = controller.WatchesRawSource(source.TypedKind(mgr.GetCache(), &apiextensionsv1.CustomResourceDefinition{}, crdHandler, crdPredicate))
 
-	if !r.envoyFilterUnavailable.Load() {
+	if envoyFilterInstalled {
 		// enqueue when envoy filter changes (cross-namespace, so we use Watches instead of Owns)
 		controller = controller.Watches(&istionetv1alpha3.EnvoyFilter{}, handler.EnqueueRequestsFromMapFunc(r.enqueueMCPGatewayExtForEnvoyFilter))
 	}

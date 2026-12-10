@@ -81,7 +81,7 @@ func (r *MCPGatewayExtensionValidator) FindValidMCPGatewayExtsForGateway(ctx con
 	validExtensions := []*mcpv1.MCPGatewayExtension{}
 	mcpGatewayExtList := &mcpv1.MCPGatewayExtensionList{}
 	if err := r.List(ctx, mcpGatewayExtList,
-		client.MatchingFields{gatewayIndexKey: gatewayToMCPExtIndexValue(*g)},
+		client.MatchingFields{gatewayIndexKey: gatewayToMCPExtIndexValue(g)},
 	); err != nil {
 		return validExtensions, err
 	}

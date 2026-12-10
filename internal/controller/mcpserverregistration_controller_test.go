@@ -23,6 +23,72 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
+func TestMCPServerRegistrationPredicateEnqueuesDeletion(t *testing.T) {
+	registration := &mcpv1.MCPServerRegistration{}
+	deleting := registration.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	if !mcpServerRegistrationPredicate().Update(event.UpdateEvent{ObjectOld: registration, ObjectNew: deleting}) {
+		t.Fatal("expected setting the deletion timestamp to enqueue the registration")
+	}
+}
+
+func TestMCPServerRegistrationPredicateEnqueuesHTTPRouteCacheOptOutChanges(t *testing.T) {
+	annotated := func(value string) *mcpv1.MCPServerRegistration {
+		return &mcpv1.MCPServerRegistration{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{disableHTTPRouteCacheAnnotation: value},
+		}}
+	}
+	unannotated := &mcpv1.MCPServerRegistration{}
+	predicate := mcpServerRegistrationPredicate()
+	for _, tc := range []struct {
+		name     string
+		old, new *mcpv1.MCPServerRegistration
+		want     bool
+	}{
+		{"added", unannotated, annotated("true"), true},
+		{"changed", annotated("true"), annotated("false"), true},
+		{"removed", annotated("true"), unannotated, true},
+		{"unchanged", annotated("true"), annotated("true"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := predicate.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new})
+			if got != tc.want {
+				t.Fatalf("predicate.Update() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasUnpublishedSpecChange(t *testing.T) {
+	ready := metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 2}
+	disabled := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: conditionReasonDisabled, ObservedGeneration: 2}
+	notReady := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: conditionReasonNotReady, ObservedGeneration: 2}
+	older := metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 1}
+
+	for _, tc := range []struct {
+		name       string
+		generation int64
+		conditions []metav1.Condition
+		want       bool
+	}{
+		{"initial spec", 1, nil, false},
+		{"current generation ready", 2, []metav1.Condition{ready}, false},
+		{"current generation disabled", 2, []metav1.Condition{disabled}, false},
+		{"current generation not ready", 2, []metav1.Condition{notReady}, true},
+		{"older generation ready", 2, []metav1.Condition{older}, true},
+		{"no ready condition", 2, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registration := &mcpv1.MCPServerRegistration{ObjectMeta: metav1.ObjectMeta{Generation: tc.generation}}
+			registration.Status.Conditions = tc.conditions
+			if got := hasUnpublishedSpecChange(registration); got != tc.want {
+				t.Fatalf("hasUnpublishedSpecChange() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDesiredRouteParents(t *testing.T) {
 	now := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	accepted := metav1.Condition{
