@@ -54,6 +54,10 @@
 
 - When a registered backend MCP Server, emits a `notifications/tools/list_changed` a notification should be received by the connected clients. When the clients receive this notification they should get a changed tools/list. 
 
+### [Happy] Test progress notifications from concurrent slow tools are streamed, not buffered
+
+- Register server1 and server2 with unique prefixes; both expose a `slow` tool that sends a `notifications/progress` about once a second. One client calls both slow tools concurrently, each with its own progress token. Each call should succeed and the client should receive at least two progress notifications per token. The first two notifications for each token should arrive at least one second before either call completes, proving the gateway forwards notifications from both backends as they are sent rather than buffering or bunching them with the tool result.
+
 ### [Happy] Test no two mcp-session-ids are the same
 
 - When a client initializes with the gateway, the session id it receives should be unique. So if two clients connect at basically the same time, each of those clients should get a unique session id.

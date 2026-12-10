@@ -525,6 +525,103 @@ var _ = Describe("MCP Gateway Registration Happy Path", func() {
 		}
 	})
 
+	It("[Happy] concurrent slow tools on different backends should stream progress notifications without buffering", func() {
+		testResources := []client.Object{}
+		deferCleanupResources(&testResources)
+		mcpGatewayClient := newTestGatewayClient()
+
+		By("Registering server1 and server2, both of which have a slow tool")
+		reg1 := NewMCPServerResourcesWithDefaults("slow-progress-1", k8sClient).
+			WithBackendTarget(sharedMCPTestServer1, 9090).WithPrefix("slowp1_").Build()
+		testResources = append(testResources, reg1.GetObjects()...)
+		server1 := reg1.Register(ctx)
+
+		reg2 := NewMCPServerResourcesWithDefaults("slow-progress-2", k8sClient).
+			WithBackendTarget(sharedMCPTestServer2, 9090).WithPrefix("slowp2_").Build()
+		testResources = append(testResources, reg2.GetObjects()...)
+		server2 := reg2.Register(ctx)
+
+		Eventually(func(g Gomega) {
+			g.Expect(VerifyMCPServerRegistrationReady(ctx, k8sClient, server1.Name, server1.Namespace)).To(BeNil())
+			g.Expect(VerifyMCPServerRegistrationReady(ctx, k8sClient, server2.Name, server2.Namespace)).To(BeNil())
+		}, TestTimeoutLong, TestRetryInterval).To(Succeed())
+		WaitForToolsWithPrefix(ctx, mcpGatewayClient, server1.Spec.Prefix)
+		WaitForToolsWithPrefix(ctx, mcpGatewayClient, server2.Spec.Prefix)
+
+		By("Connecting a client that records when each progress notification arrives")
+		type progressEvent struct {
+			token string
+			at    time.Duration
+		}
+		events := make(chan progressEvent, 64)
+		start := time.Now()
+		progressClient := mcp.NewClient(&mcp.Implementation{Name: "e2e-progress", Version: "0.0.1"}, &mcp.ClientOptions{
+			ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+				ev := progressEvent{token: fmt.Sprint(req.Params.ProgressToken), at: time.Since(start)}
+				GinkgoWriter.Println("progress", ev.token, "at", ev.at)
+				select {
+				case events <- ev:
+				default:
+				}
+			},
+		})
+		session, err := progressClient.Connect(ctx, buildGatewayTransport(gatewayURL, nil, true), nil)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = session.Close() }()
+
+		By("Calling both slow tools concurrently, each with its own progress token")
+		// each slow tool sends a progress notification about once a second until it finishes
+		const seconds = 5
+		tokens := []string{"slowp1-token", "slowp2-token"}
+		tools := []string{server1.Spec.Prefix + "slow", server2.Spec.Prefix + "slow"}
+		done := make([]time.Duration, len(tools))
+		callErrs := make([]error, len(tools))
+		var wg sync.WaitGroup
+		for i := range tools {
+			wg.Go(func() {
+				params := &mcp.CallToolParams{Name: tools[i], Arguments: map[string]any{"seconds": seconds}}
+				params.SetProgressToken(tokens[i])
+				callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				res, callErr := session.CallTool(callCtx, params)
+				if callErr == nil && res.IsError {
+					callErr = fmt.Errorf("tool %s returned an error result", tools[i])
+				}
+				callErrs[i] = callErr
+				done[i] = time.Since(start)
+			})
+		}
+		wg.Wait()
+		for i := range tools {
+			Expect(callErrs[i]).NotTo(HaveOccurred(), "call to %s", tools[i])
+		}
+
+		By("Verifying notifications from both backends arrived while both calls were still running")
+		arrivals := map[string][]time.Duration{}
+		Eventually(func(g Gomega) {
+			for drained := false; !drained; {
+				select {
+				case ev := <-events:
+					arrivals[ev.token] = append(arrivals[ev.token], ev.at)
+				default:
+					drained = true
+				}
+			}
+			for _, t := range tokens {
+				g.Expect(len(arrivals[t])).To(BeNumerically(">=", 2), "notifications for %s", t)
+			}
+		}, TestTimeoutShort, TestRetryInterval).To(Succeed())
+
+		// a buffered stream delivers notifications in a bunch with the result, so the
+		// second notification of each call, not only the first, must land well before
+		// either call finishes
+		deadline := min(done[0], done[1]) - time.Second
+		for _, t := range tokens {
+			Expect(arrivals[t][1]).To(BeNumerically("<", deadline),
+				"second notification for %s at %v (all: %v), calls finished at %v", t, arrivals[t][1], arrivals[t], done)
+		}
+	})
+
 	It("[Full] Redis session cache persists backend sessions across pod restarts", Serial, func() {
 		testResources := []client.Object{}
 		deferCleanupResources(&testResources)
