@@ -63,7 +63,7 @@ func (b *TableBuilder) AddPrefix(prefix string, route *ServerRoute) *TableBuilde
 // resource-federated servers, used to resolve a resources/read URI's
 // authority segment back to its owning server.
 func (b *TableBuilder) AddResourcePrefix(prefix string, route *ServerRoute) *TableBuilder {
-	b.resourcePrefixes[prefix] = route
+	b.resourcePrefixes[EnsureSeparator(prefix)] = route
 	return b
 }
 
