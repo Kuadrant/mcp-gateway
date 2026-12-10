@@ -23,18 +23,6 @@ type apiResourceDiscovery interface {
 	ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error)
 }
 
-func (r *MCPGatewayExtensionReconciler) refreshEnvoyFilterAvailability() error {
-	if r.envoyFilterDiscovery == nil {
-		return nil
-	}
-	available, err := envoyFilterAvailable(r.envoyFilterDiscovery)
-	if err != nil {
-		return err
-	}
-	r.envoyFilterUnavailable.Store(!available)
-	return nil
-}
-
 func (r *MCPGatewayExtensionReconciler) reconcileUnavailableEnvoyFilter(ctx context.Context, mcpExt *mcpv1.MCPGatewayExtension) (ctrl.Result, error) {
 	if !r.envoyFilterUnavailable.Load() {
 		return ctrl.Result{}, nil
@@ -99,7 +87,8 @@ func (r *MCPGatewayExtensionReconciler) enqueueRequestsForEnvoyFilterCRD(
 	}
 }
 
-func envoyFilterAvailable(discovery apiResourceDiscovery) (bool, error) {
+// EnvoyFilterAvailable reports whether the EnvoyFilter API is available.
+func EnvoyFilterAvailable(discovery apiResourceDiscovery) (bool, error) {
 	resources, err := discovery.ServerResourcesForGroupVersion(envoyFilterGroupVersion)
 	if apierrors.IsNotFound(err) {
 		return false, nil

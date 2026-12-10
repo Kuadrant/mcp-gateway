@@ -8,6 +8,11 @@
 - When a developer creates multiple MCPServerRegistration resources with their corresponding HTTPRoutes, the gateway should register all servers and make their tools available. Each server's tools should be prefixed with the server's prefix to avoid naming conflicts. A tools/list request should return tools from all registered servers.
 
 
+### Test HTTPRoute cache opt-out
+
+- Register two MCP servers, one with `mcp.kuadrant.io/disable-httproute-cache: "true"` on its MCPServerRegistration. Both registrations become Ready and `tools/list` includes tools for each prefix. The default route has the `mcp.kuadrant.io/httproute=true` label. The opted-out route has no `mcp.kuadrant.io/httproute` label.
+
+
 ### [Happy] Test unregistering MCP servers from the gateway
 
 - When an MCPServerRegistration resource is deleted from the cluster, the gateway should remove the server and its tools should no longer be available. A subsequent tools/list request should not include any tools with that server's prefix.

@@ -28,35 +28,6 @@ func (s stubAPIResourceDiscovery) ServerResourcesForGroupVersion(string) (*metav
 	return s.resources, s.err
 }
 
-type mutableAPIResourceDiscovery struct {
-	resources *metav1.APIResourceList
-	err       error
-}
-
-func (s *mutableAPIResourceDiscovery) ServerResourcesForGroupVersion(string) (*metav1.APIResourceList, error) {
-	return s.resources, s.err
-}
-
-func TestRefreshEnvoyFilterAvailability(t *testing.T) {
-	discovery := &mutableAPIResourceDiscovery{
-		err: apierrors.NewNotFound(schema.GroupResource{Group: "networking.istio.io", Resource: "envoyfilters"}, ""),
-	}
-	reconciler := &MCPGatewayExtensionReconciler{
-		envoyFilterDiscovery: discovery,
-	}
-	reconciler.envoyFilterUnavailable.Store(true)
-
-	require.NoError(t, reconciler.refreshEnvoyFilterAvailability())
-	require.True(t, reconciler.envoyFilterUnavailable.Load())
-
-	discovery.err = nil
-	discovery.resources = &metav1.APIResourceList{
-		APIResources: []metav1.APIResource{{Name: "envoyfilters", Kind: "EnvoyFilter"}},
-	}
-	require.NoError(t, reconciler.refreshEnvoyFilterAvailability())
-	require.False(t, reconciler.envoyFilterUnavailable.Load())
-}
-
 func TestReconcileUnavailableEnvoyFilter(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, mcpv1.AddToScheme(scheme))
@@ -148,7 +119,7 @@ func TestEnvoyFilterAvailable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := envoyFilterAvailable(stubAPIResourceDiscovery{resources: tt.resources, err: tt.err})
+			got, err := EnvoyFilterAvailable(stubAPIResourceDiscovery{resources: tt.resources, err: tt.err})
 			if tt.wantErr != nil {
 				require.EqualError(t, err, tt.wantErr.Error())
 			} else {

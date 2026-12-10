@@ -12,8 +12,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 func isBrokerMetaTool(name string) bool {
@@ -98,6 +100,59 @@ var _ = Describe("Tool Discovery", Ordered, func() {
 	JustAfterEach(func() {
 		if CurrentSpecReport().Failed() {
 			DumpClusterState(ctx, toolDiscNamespace, dualProtoNamespace, SystemNamespace, GatewayNamespace)
+		}
+	})
+
+	It("lists tools with HTTPRoute caching enabled by default or disabled by annotation", func() {
+		const cacheLabel = "mcp.kuadrant.io/httproute"
+		newGatewayClient()
+
+		for _, tc := range []struct {
+			name, prefix string
+			optOut       bool
+		}{
+			{"e2e-route-cache-default", "route_cache_default_", false},
+			{"e2e-route-cache-disabled", "route_cache_disabled_", true},
+		} {
+			By("Registering " + tc.name)
+			reg := NewTestResources(tc.name, k8sClient).
+				InNamespace(toolDiscNamespace).
+				WithBackendNamespace(TestServerNameSpace).
+				WithHostname(ToolDiscoveryServerHost).
+				WithPrefix(tc.prefix).
+				WithSectionName(ToolDiscoveryListenerName).
+				Build()
+			objects := reg.GetObjects()
+			for _, obj := range objects {
+				obj.SetName(tc.name)
+				CleanupResource(ctx, k8sClient, obj)
+			}
+			for _, obj := range objects {
+				Eventually(func() error {
+					return k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))
+				}, TestTimeoutShort, TestRetryInterval).Should(MatchError(apierrors.IsNotFound, "IsNotFound"))
+			}
+			deferCleanupResources(&objects)
+
+			server := reg.GetMCPServer()
+			server.Spec.TargetRef.Name = reg.GetHTTPRouteName()
+			if tc.optOut {
+				server.Annotations = map[string]string{"mcp.kuadrant.io/disable-httproute-cache": "true"}
+			}
+			reg.Register(ctx)
+
+			Eventually(func() error {
+				return VerifyMCPServerRegistrationReady(ctx, k8sClient, server.Name, server.Namespace)
+			}, TestTimeoutLong, TestRetryInterval).Should(Succeed())
+			WaitForToolsWithPrefix(ctx, mcpGatewayClient, tc.prefix)
+
+			route := &gatewayv1.HTTPRoute{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: server.Namespace, Name: server.Spec.TargetRef.Name}, route)).To(Succeed())
+			if tc.optOut {
+				Expect(route.Labels).NotTo(HaveKey(cacheLabel))
+			} else {
+				Expect(route.Labels).To(HaveKeyWithValue(cacheLabel, "true"))
+			}
 		}
 	})
 
