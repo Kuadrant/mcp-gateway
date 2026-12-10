@@ -12,9 +12,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func testReconciler(objs ...client.Object) *MCPGatewayExtensionReconciler {
+	return testReconcilerWithInterceptor(interceptor.Funcs{}, objs...)
+}
+
+// testReconcilerWithInterceptor builds a reconciler whose fake client calls go through funcs
+func testReconcilerWithInterceptor(funcs interceptor.Funcs, objs ...client.Object) *MCPGatewayExtensionReconciler {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = mcpv1.AddToScheme(scheme)
@@ -22,6 +28,7 @@ func testReconciler(objs ...client.Object) *MCPGatewayExtensionReconciler {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objs...).
+		WithInterceptorFuncs(funcs).
 		Build()
 
 	return &MCPGatewayExtensionReconciler{

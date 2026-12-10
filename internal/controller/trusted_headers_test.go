@@ -6,15 +6,15 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
@@ -166,25 +166,6 @@ func trustedHeadersSecret(name string, data map[string][]byte) *corev1.Secret {
 	}
 }
 
-func trustedHeadersReconciler(funcs interceptor.Funcs, objs ...client.Object) *MCPGatewayExtensionReconciler {
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	_ = mcpv1.AddToScheme(scheme)
-
-	fc := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(objs...).
-		WithInterceptorFuncs(funcs).
-		Build()
-
-	return &MCPGatewayExtensionReconciler{
-		Client:          fc,
-		Scheme:          scheme,
-		DirectAPIReader: fc,
-		log:             slog.New(slog.DiscardHandler),
-	}
-}
-
 // failGet returns an interceptor that fails Get for the named object
 func failGet(name string) interceptor.Funcs {
 	return interceptor.Funcs{
@@ -209,6 +190,20 @@ func failCreate(name string) interceptor.Funcs {
 	}
 }
 
+// secretNames lists the secrets in the fake cluster
+func secretNames(t *testing.T, r *MCPGatewayExtensionReconciler) []string {
+	t.Helper()
+	list := &corev1.SecretList{}
+	if err := r.List(context.Background(), list); err != nil {
+		t.Fatalf("failed to list secrets: %v", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for i := range list.Items {
+		names = append(names, list.Items[i].Name)
+	}
+	return names
+}
+
 // assertMatchingKeyPair verifies both secrets exist, are owned by mcpExt and hold a matching ecdsa pair
 func assertMatchingKeyPair(t *testing.T, r *MCPGatewayExtensionReconciler, mcpExt *mcpv1.MCPGatewayExtension) (pubPEM, privPEM []byte) {
 	t.Helper()
@@ -223,7 +218,7 @@ func assertMatchingKeyPair(t *testing.T, r *MCPGatewayExtensionReconciler, mcpEx
 	}
 
 	for _, s := range []*corev1.Secret{pub, priv} {
-		if len(s.OwnerReferences) != 1 || s.OwnerReferences[0].UID != mcpExt.UID {
+		if !metav1.IsControlledBy(s, mcpExt) {
 			t.Errorf("secret %s owner references = %v, want controller ref to %s", s.Name, s.OwnerReferences, mcpExt.UID)
 		}
 		if s.Labels[labelManagedBy] != labelManagedByValue {
@@ -310,15 +305,24 @@ func TestReconcileTrustedHeaders(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := trustedHeadersReconciler(tt.funcs, tt.objs...)
+			r := testReconcilerWithInterceptor(tt.funcs, tt.objs...)
+			before := secretNames(t, r)
 			err := r.reconcileTrustedHeaders(context.Background(), tt.ext)
 
-			if !tt.wantErr {
+			if tt.wantPair {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if tt.wantPair {
-					assertMatchingKeyPair(t, r, tt.ext)
+				assertMatchingKeyPair(t, r, tt.ext)
+				return
+			}
+			// only the generate path may create or delete secrets
+			if after := secretNames(t, r); !slices.Equal(before, after) {
+				t.Errorf("secrets changed: before %v, after %v", before, after)
+			}
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
 				}
 				return
 			}
@@ -374,7 +378,7 @@ func TestReconcileGeneratedTrustedHeaders(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := trustedHeadersReconciler(interceptor.Funcs{}, tt.objs...)
+			r := testReconcilerWithInterceptor(interceptor.Funcs{}, tt.objs...)
 			ext := trustedHeadersExt(mcpv1.KeyGenerationEnabled)
 
 			if err := r.reconcileGeneratedTrustedHeaders(context.Background(), ext); err != nil {
@@ -395,7 +399,7 @@ func TestReconcileGeneratedTrustedHeaders(t *testing.T) {
 func TestReconcileGeneratedTrustedHeaders_ExistingPairIsNoop(t *testing.T) {
 	pubData := map[string][]byte{"key": []byte("existing-public")}
 	privData := map[string][]byte{"key": []byte("existing-private")}
-	r := trustedHeadersReconciler(interceptor.Funcs{},
+	r := testReconcilerWithInterceptor(interceptor.Funcs{},
 		trustedHeadersSecret(thPubName, pubData),
 		trustedHeadersSecret(thPrivName, privData))
 
@@ -414,34 +418,54 @@ func TestReconcileGeneratedTrustedHeaders_ExistingPairIsNoop(t *testing.T) {
 	}
 }
 
-// the orphan may be removed by someone else between the existence check and the delete
+// the orphan may be removed by someone else while the controller is replacing it
 func TestReconcileGeneratedTrustedHeaders_OrphanVanishes(t *testing.T) {
-	for _, orphan := range []string{thPubName, thPrivName} {
-		t.Run(orphan, func(t *testing.T) {
-			gets := 0
-			funcs := interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if key.Name == orphan {
-						gets++
-						if gets == 2 {
-							// simulate concurrent removal before the orphan re-fetch
-							s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: orphan, Namespace: key.Namespace}}
-							if err := c.Delete(ctx, s); err != nil {
-								return err
-							}
+	secretGR := schema.GroupResource{Resource: "secrets"}
+
+	// removes the orphan just before it is re-fetched, so the re-fetch returns NotFound.
+	// counting is the only way to reach that branch, as the first Get must still find the orphan.
+	vanishBeforeRefetch := func(orphan string) interceptor.Funcs {
+		gets := 0
+		return interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == orphan {
+					gets++
+					if gets == 2 {
+						s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: orphan, Namespace: key.Namespace}}
+						if err := c.Delete(ctx, s); err != nil {
+							return err
 						}
 					}
-					return c.Get(ctx, key, obj, opts...)
-				},
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}
+	}
+	// the orphan is removed by someone else as the controller deletes it, so Delete returns NotFound
+	vanishDuringDelete := interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if err := c.Delete(ctx, obj, opts...); err != nil {
+				return err
 			}
-			r := trustedHeadersReconciler(funcs, trustedHeadersSecret(orphan, map[string][]byte{"key": []byte("orphan")}))
-			ext := trustedHeadersExt(mcpv1.KeyGenerationEnabled)
+			return apierrors.NewNotFound(secretGR, obj.GetName())
+		},
+	}
 
-			if err := r.reconcileGeneratedTrustedHeaders(context.Background(), ext); err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			assertMatchingKeyPair(t, r, ext)
-		})
+	for _, orphan := range []string{thPubName, thPrivName} {
+		for name, funcs := range map[string]interceptor.Funcs{
+			"before re-fetch": vanishBeforeRefetch(orphan),
+			"during delete":   vanishDuringDelete,
+		} {
+			t.Run(orphan+"/"+name, func(t *testing.T) {
+				r := testReconcilerWithInterceptor(funcs, trustedHeadersSecret(orphan, map[string][]byte{"key": []byte("orphan")}))
+				ext := trustedHeadersExt(mcpv1.KeyGenerationEnabled)
+
+				if err := r.reconcileGeneratedTrustedHeaders(context.Background(), ext); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				assertMatchingKeyPair(t, r, ext)
+			})
+		}
 	}
 }
 
@@ -449,7 +473,8 @@ func TestReconcileGeneratedTrustedHeaders_Errors(t *testing.T) {
 	orphanPub := trustedHeadersSecret(thPubName, map[string][]byte{"key": []byte("orphan")})
 	orphanPriv := trustedHeadersSecret(thPrivName, map[string][]byte{"key": []byte("orphan")})
 
-	// fails Get on the second lookup of name (the orphan re-fetch)
+	// fails the second Get of name, which is the orphan re-fetch; the first must succeed
+	// so the orphan is detected, which is why the calls are counted
 	failSecondGet := func(name string) interceptor.Funcs {
 		gets := 0
 		return interceptor.Funcs{
@@ -524,7 +549,7 @@ func TestReconcileGeneratedTrustedHeaders_Errors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := trustedHeadersReconciler(tt.funcs, tt.objs...)
+			r := testReconcilerWithInterceptor(tt.funcs, tt.objs...)
 			err := r.reconcileGeneratedTrustedHeaders(context.Background(), trustedHeadersExt(mcpv1.KeyGenerationEnabled))
 			if err == nil {
 				t.Fatal("expected error, got nil")
