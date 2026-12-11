@@ -63,8 +63,6 @@ data:
 
           Question: Should the message be blocked (Yes or No)?
           Answer:
-    rails.co: |
-      # Minimal Colang file. "self check input" / "self check output" are
-      # built-in NeMo Guardrails flows, so no custom flow definitions are
-      # required here - but the server refuses to start without this file
-      # present alongside config.yaml.
+  rails.co: |
+    # Both self checks use built-in flows, but the server refuses to start without this file
+    # present alongside config.yaml.

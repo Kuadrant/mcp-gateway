@@ -298,6 +298,7 @@ omitempty
 omitzero
 onlytools
 onsi
+opendatahub
 operatorframework
 operatorgroup
 opm
@@ -406,6 +407,7 @@ traceql
 tracetest
 trestore
 trunc
+trustyai
 Ttog
 typepb
 typev
