@@ -111,6 +111,29 @@ func TestBuildRoutingTable_ResourcePrefixMatchesBroker(t *testing.T) {
 	}
 }
 
+func TestBuildRoutingTable_ResourcePrefixSameSeparatorMatchesBroker(t *testing.T) {
+	b := &mcpBrokerImpl{
+		logger: slog.Default(),
+		mcpServers: map[config.UpstreamMCPID]upstream.ActiveMCPServer{
+			"gh":  &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh", Prefix: "gh"}, supportsResources: true},
+			"gh_": &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh-underscore", Prefix: "gh_"}, supportsResources: true},
+		},
+	}
+
+	server, err := b.GetServerInfoByResource("ui://gh_entry.html")
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	// map order changes between runs, so build the table several times
+	for i := 0; i < 20; i++ {
+		route, ok := b.buildRoutingTable().LookupResourcePrefix("gh_entry.html")
+		if assert.True(t, ok) {
+			assert.Equal(t, server.Name, route.Name)
+		}
+	}
+}
+
 func TestBuildRoutingTable_CopiesGuardrailsConfigIDs(t *testing.T) {
 	b := &mcpBrokerImpl{
 		logger: slog.Default(),
