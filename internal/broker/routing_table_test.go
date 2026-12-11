@@ -87,6 +87,53 @@ func TestBuildRoutingTable_ResourcePrefixSkipConditions(t *testing.T) {
 	assert.False(t, ok, "server that doesn't support resources must not be resource-routable")
 }
 
+func TestBuildRoutingTable_ResourcePrefixMatchesBroker(t *testing.T) {
+	b := &mcpBrokerImpl{
+		logger: slog.Default(),
+		mcpServers: map[config.UpstreamMCPID]upstream.ActiveMCPServer{
+			"gh":    &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh", Prefix: "gh"}, supportsResources: true},
+			"ghent": &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh-ent", Prefix: "gh_ent"}, supportsResources: true},
+		},
+	}
+
+	table := b.buildRoutingTable()
+
+	for _, authority := range []string{"gh_entry.html", "gh_ent_entry.html", "ghost.html"} {
+		route, ok := table.LookupResourcePrefix(authority)
+		server, err := b.GetServerInfoByResource("ui://" + authority)
+		if err != nil {
+			assert.False(t, ok, "router matched %s but the broker did not", authority)
+			continue
+		}
+		if assert.True(t, ok, "broker matched %s but the router did not", authority) {
+			assert.Equal(t, server.Name, route.Name, "router and broker disagree on %s", authority)
+		}
+	}
+}
+
+func TestBuildRoutingTable_ResourcePrefixSameSeparatorMatchesBroker(t *testing.T) {
+	b := &mcpBrokerImpl{
+		logger: slog.Default(),
+		mcpServers: map[config.UpstreamMCPID]upstream.ActiveMCPServer{
+			"gh":  &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh", Prefix: "gh"}, supportsResources: true},
+			"gh_": &resourceCapableMockServer{cfg: config.MCPServer{Name: "gh-underscore", Prefix: "gh_"}, supportsResources: true},
+		},
+	}
+
+	server, err := b.GetServerInfoByResource("ui://gh_entry.html")
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	// map order changes between runs, so build the table several times
+	for i := 0; i < 20; i++ {
+		route, ok := b.buildRoutingTable().LookupResourcePrefix("gh_entry.html")
+		if assert.True(t, ok) {
+			assert.Equal(t, server.Name, route.Name)
+		}
+	}
+}
+
 func TestBuildRoutingTable_CopiesGuardrailsConfigIDs(t *testing.T) {
 	b := &mcpBrokerImpl{
 		logger: slog.Default(),
