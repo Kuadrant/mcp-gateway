@@ -14,11 +14,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -104,7 +107,7 @@ func TestInitialize(t *testing.T) {
 				defaultClient: &http.Client{},
 				clients:       make(map[string]*http.Client),
 			}
-			client, err := Initialize(context.Background(), tc.gatewayHost, tc.conf, tc.passThroughHeaders, false, pool)
+			client, err := Initialize(context.Background(), tc.gatewayHost, tc.conf, tc.passThroughHeaders, false, pool, nil)
 			if tc.expectedError {
 				require.Error(t, err)
 				return
@@ -161,7 +164,7 @@ func TestInitializeAgainstLegacyServer(t *testing.T) {
 		Hostname: u.Host,
 	}
 
-	session, err := Initialize(context.Background(), u.Host, conf, map[string]string{}, false, pool)
+	session, err := Initialize(context.Background(), u.Host, conf, map[string]string{}, false, pool, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, session.ID(), "hairpin init must yield a backend session id")
 
@@ -318,4 +321,70 @@ func generateHairpinTestCAPEM(t *testing.T) []byte {
 	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	require.NoError(t, err)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+}
+
+// TestInitialize_MintsHeadersPerRequest pins that headers from the minter are
+// resolved for every request on the session, including the DELETE sent by
+// Close, instead of being fixed when the session is created. The backend-init
+// token expires within seconds, so replaying the initialize token on close is
+// rejected by the router.
+func TestInitialize_MintsHeadersPerRequest(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		seen []string // "METHOD:router-key"
+	)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0.0.1"}, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+":"+r.Header.Get("Router-Key"))
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	var n atomic.Int32
+	mint := func() (map[string]string, error) {
+		return map[string]string{"router-key": fmt.Sprintf("token-%d", n.Add(1))}, nil
+	}
+	pool := &HairpinClientPool{defaultClient: &http.Client{}, clients: make(map[string]*http.Client)}
+	conf := &config.MCPServer{Name: "b", Hostname: "b.mcp.local", URL: ts.URL + "/mcp"}
+	// a static router-key must lose to the minted one
+	headers := map[string]string{"router-key": "stale-static", "mcp-init-host": "b.mcp.local"}
+
+	cs, err := Initialize(context.Background(), ts.URL, conf, headers, false, pool, mint)
+	require.NoError(t, err)
+	require.NoError(t, cs.Close())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotContains(t, seen, "POST:stale-static")
+	require.NotContains(t, seen, "DELETE:stale-static")
+	var deleteKey string
+	postKeys := map[string]bool{}
+	for _, s := range seen {
+		method, key, _ := strings.Cut(s, ":")
+		switch method {
+		case http.MethodDelete:
+			deleteKey = key
+		case http.MethodPost:
+			postKeys[key] = true
+		}
+	}
+	require.NotEmpty(t, deleteKey, "Close must send a DELETE to the hairpin target")
+	require.NotContains(t, postKeys, deleteKey, "the close DELETE must carry a freshly minted key, not one used by initialize")
+}
+
+// TestInitialize_MintError aborts the request rather than sending it without
+// the routing key.
+func TestInitialize_MintError(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer ts.Close()
+	pool := &HairpinClientPool{defaultClient: &http.Client{}, clients: make(map[string]*http.Client)}
+	conf := &config.MCPServer{Name: "b", Hostname: "b.mcp.local", URL: ts.URL + "/mcp"}
+	_, err := Initialize(context.Background(), ts.URL, conf, map[string]string{}, false, pool,
+		func() (map[string]string, error) { return nil, errors.New("sign failed") })
+	require.ErrorContains(t, err, "sign failed")
+	require.Zero(t, hits.Load(), "no request may leave without the minted headers")
 }

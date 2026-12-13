@@ -191,7 +191,7 @@ func newTestRouterWithSession(t *testing.T, serverConfigs []*config.MCPServer, s
 	require.True(t, sessionAdded)
 
 	// Prevent real initialization from being called
-	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 		return nil, fmt.Errorf("InitForClient should not be called when session exists")
 	}
 
@@ -356,7 +356,7 @@ func TestHandleRequestBody(t *testing.T) {
 	require.True(t, sessionAdded)
 
 	// Mock InitForClient - should not be called since session exists
-	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 		// This should not be called in this test since session exists in cache
 		return nil, fmt.Errorf("InitForClient should not be called when session exists")
 	}
@@ -1305,7 +1305,7 @@ func TestRouteToolCall_Guardrails(t *testing.T) {
 		sessionAdded, err := router.SessionCache.AddSession(context.Background(), validToken, "dummy", "mock-upstream-session-id", 0)
 		require.NoError(t, err)
 		require.True(t, sessionAdded)
-		router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+		router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 			return nil, fmt.Errorf("InitForClient should not be called when session exists")
 		}
 		cfg := &config.MCPServersConfig{
@@ -1535,7 +1535,9 @@ func TestHandleNoneToolCall_HairpinJWTValidation(t *testing.T) {
 // clients.Initialize.
 func TestInitializeMCPServerSession_PassThroughHeaders(t *testing.T) {
 	var captured map[string]string
-	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, headers map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	var minter clients.HeaderMinter
+	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, headers map[string]string, _ bool, _ *clients.HairpinClientPool, mint clients.HeaderMinter) (*mcp.ClientSession, error) {
+		minter = mint
 		captured = make(map[string]string, len(headers))
 		for k, v := range headers {
 			captured[k] = v
@@ -1600,9 +1602,16 @@ func TestInitializeMCPServerSession_PassThroughHeaders(t *testing.T) {
 	require.NotContains(t, captured, "x-mcp-authorized", "broker-only filtering header must not reach upstream")
 	require.NotContains(t, captured, "x-mcp-virtualserver", "broker-only filtering header must not reach upstream")
 
-	// router-key and mcp-init-host must be set by the router (not from client input)
-	require.Contains(t, captured, RoutingKey, "router must set the routing key")
-	require.NotEqual(t, "attacker-supplied-key", captured[RoutingKey], "client-supplied router-key must be overwritten")
+	// the router-key is minted per hairpin request, never carried in the static
+	// headers (a client-supplied value must not reach the upstream either)
+	require.NotContains(t, captured, RoutingKey, "router-key must not be fixed at init")
+	require.NotNil(t, minter, "router must supply a per-request header minter")
+	minted, err := minter()
+	require.NoError(t, err)
+	require.NoError(t, router.JWTManager.ValidateBackendInitToken(minted[RoutingKey], "backend.example.com"), "minted key must be a valid backend-init token for the server")
+	minted2, err := minter()
+	require.NoError(t, err)
+	require.NotEqual(t, minted[RoutingKey], minted2[RoutingKey], "each request gets a distinct token")
 	require.Equal(t, "backend.example.com", captured["mcp-init-host"], "mcp-init-host must be set to the server hostname, not client-supplied value")
 
 	// custom headers and authorization are passed through
@@ -1650,7 +1659,7 @@ func TestInitializeMCPServerSession_UpstreamErrorPropagation(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+			mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 				return nil, tc.initErr
 			}
 
@@ -1797,7 +1806,7 @@ func TestHandlePromptGet(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sessionAdded)
 
-	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	mockInitForClient := func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 		return nil, fmt.Errorf("InitForClient should not be called when session exists")
 	}
 	router.InitForClient = mockInitForClient
@@ -1925,7 +1934,7 @@ func TestHandleResourceRead(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sessionAdded)
 
-	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 		return nil, fmt.Errorf("InitForClient should not be called when session exists")
 	}
 
@@ -2401,7 +2410,7 @@ func setupTokenResolutionTestRouter(t *testing.T, serverConfigs []*config.MCPSer
 		require.NoError(t, err)
 	}
 
-	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+	router.InitForClient = func(_ context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool, _ clients.HeaderMinter) (*mcp.ClientSession, error) {
 		return nil, fmt.Errorf("should not be called")
 	}
 	router.TokenElicitationMap = tokenElicitationMap
@@ -2799,4 +2808,136 @@ func TestRouter202511_StatelessOnlyPromptRejected(t *testing.T) {
 	require.Equal(t, 200, decision.Error.StatusCode)
 	require.Contains(t, decision.Error.JSONRPCErr, "-32602")
 	require.Contains(t, decision.Error.JSONRPCErr, "Prompt not found")
+}
+
+func TestRouteHairpinDelete(t *testing.T) {
+	const backendHost = "backend.example.com"
+	newRouter := func(t *testing.T) *Router202511 {
+		t.Helper()
+		router, _ := newTestRouter(t, nil, map[string]string{}, map[string]string{})
+		return router
+	}
+	mustError := func(t *testing.T, d *Decision, code int) {
+		t.Helper()
+		require.NotNil(t, d)
+		require.NotNil(t, d.Error)
+		require.Equal(t, code, d.Error.StatusCode)
+	}
+
+	t.Run("valid token retargets the DELETE to the backend and strips router headers", func(t *testing.T) {
+		router := newRouter(t)
+		token, err := router.JWTManager.GenerateBackendInitToken(backendHost)
+		require.NoError(t, err)
+		d := router.RouteHairpinDelete(context.Background(), &Request{
+			Method:     "DELETE",
+			SessionID:  "backend-session",
+			RawHeaders: map[string]string{"mcp-init-host": backendHost, RoutingKey: token},
+		})
+		require.NotNil(t, d)
+		require.Nil(t, d.Error)
+		require.Equal(t, backendHost, d.Authority)
+		require.False(t, d.BrokerPass)
+		require.Contains(t, d.UnsetHeaders, "mcp-init-host")
+		require.Contains(t, d.UnsetHeaders, RoutingKey)
+		for _, h := range InternalOnlyHeaders {
+			require.Contains(t, d.UnsetHeaders, h)
+		}
+	})
+
+	t.Run("not a hairpin DELETE falls through", func(t *testing.T) {
+		router := newRouter(t)
+		// a client closing its own gateway session
+		require.Nil(t, router.RouteHairpinDelete(context.Background(), &Request{
+			Method: "DELETE", SessionID: "gateway-session", RawHeaders: map[string]string{},
+		}))
+		// other verbs never take the hairpin path
+		token, err := router.JWTManager.GenerateBackendInitToken(backendHost)
+		require.NoError(t, err)
+		require.Nil(t, router.RouteHairpinDelete(context.Background(), &Request{
+			Method: "POST", RawHeaders: map[string]string{"mcp-init-host": backendHost, RoutingKey: token},
+		}))
+	})
+
+	t.Run("rejects missing, static, expired-style and mis-bound tokens", func(t *testing.T) {
+		router := newRouter(t)
+		other, err := router.JWTManager.GenerateBackendInitToken("other.example.com")
+		require.NoError(t, err)
+		for name, key := range map[string]string{"missing": "", "static": "secret-api-key", "other host": other} {
+			t.Run(name, func(t *testing.T) {
+				d := router.RouteHairpinDelete(context.Background(), &Request{
+					Method:     "DELETE",
+					RawHeaders: map[string]string{"mcp-init-host": backendHost, RoutingKey: key},
+				})
+				mustError(t, d, 400)
+			})
+		}
+	})
+
+	t.Run("rejects when no jwt manager is configured", func(t *testing.T) {
+		router := newRouter(t)
+		router.JWTManager = nil
+		d := router.RouteHairpinDelete(context.Background(), &Request{
+			Method: "DELETE", RawHeaders: map[string]string{"mcp-init-host": backendHost},
+		})
+		mustError(t, d, 500)
+	})
+}
+
+// TestHairpinSessionClose_ReachesBackend runs the real hairpin client against a
+// stand-in for the gateway that routes each request the way the gateway does:
+// a DELETE goes through RouteHairpinDelete and is forwarded to the backend when
+// the decision retargets it, and to the broker (here: a 200 that touches
+// nothing) otherwise. Closing the session after the backend-init token used by
+// initialize has expired must still delete the backend session.
+func TestHairpinSessionClose_ReachesBackend(t *testing.T) {
+	const backendHost = "dummy.mcp.local"
+	var deletes atomic.Int32
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0.0.1"}, nil)
+	sdkHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+		}
+		sdkHandler.ServeHTTP(w, r)
+	})
+	backend := httptest.NewServer(backendHandler)
+	defer backend.Close()
+
+	serverConfigs := []*config.MCPServer{{Name: "dummy", URL: backend.URL, Prefix: "s_", State: "Enabled", Hostname: backendHost}}
+	router, _ := newTestRouter(t, serverConfigs, map[string]string{}, map[string]string{})
+
+	var brokerHits atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			raw := map[string]string{"mcp-init-host": r.Header.Get("Mcp-Init-Host"), RoutingKey: r.Header.Get("Router-Key")}
+			d := router.RouteHairpinDelete(r.Context(), &Request{Method: r.Method, SessionID: r.Header.Get("Mcp-Session-Id"), RawHeaders: raw})
+			if d == nil || d.Error != nil || d.Authority != backendHost {
+				brokerHits.Add(1)
+				w.WriteHeader(http.StatusOK) // the broker's quiet 200
+				return
+			}
+		}
+		// initialize and the rest: stand-in for the router's initialize hairpin,
+		// which validates the same token and forwards to the backend
+		backendHandler.ServeHTTP(w, r)
+	}))
+	defer gateway.Close()
+
+	pool, err := clients.BuildHairpinHTTPClientPool(gateway.URL, "", "")
+	require.NoError(t, err)
+	minted := 0
+	mint := func() (map[string]string, error) {
+		minted++
+		token, err := router.JWTManager.GenerateBackendInitToken(backendHost)
+		return map[string]string{RoutingKey: token}, err
+	}
+	cs, err := clients.Initialize(context.Background(), gateway.URL, serverConfigs[0],
+		map[string]string{"mcp-init-host": backendHost}, false, pool, mint)
+	require.NoError(t, err)
+	require.NotEmpty(t, cs.ID())
+
+	require.NoError(t, cs.Close())
+	require.Equal(t, int32(1), deletes.Load(), "the backend must receive the session DELETE")
+	require.Zero(t, brokerHits.Load(), "the DELETE must not fall through to the broker")
+	require.GreaterOrEqual(t, minted, 3, "initialize (2 POSTs) and the close DELETE each mint a token")
 }

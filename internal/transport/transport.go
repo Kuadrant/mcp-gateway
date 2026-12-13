@@ -43,6 +43,28 @@ func (d *DynamicHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	return d.Base.RoundTrip(r2)
 }
 
+// MintedHeaderRoundTripper injects headers minted per request. Unlike
+// DynamicHeaderRoundTripper the minting step can fail (e.g. signing a
+// short-lived token); a failure aborts the request instead of sending it
+// without the header.
+type MintedHeaderRoundTripper struct {
+	Base http.RoundTripper
+	Mint func() (map[string]string, error)
+}
+
+// RoundTrip implements http.RoundTripper.
+func (m *MintedHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	minted, err := m.Mint()
+	if err != nil {
+		return nil, fmt.Errorf("minting request headers: %w", err)
+	}
+	r2 := req.Clone(req.Context())
+	for k, v := range minted {
+		r2.Header.Set(k, v)
+	}
+	return m.Base.RoundTrip(r2)
+}
+
 // PeekRequestBody returns the request body without consuming it, preferring
 // GetBody and restoring req.Body otherwise. ok is false when the request has
 // no body or reading it fails.
