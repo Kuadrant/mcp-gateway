@@ -2,6 +2,10 @@
 
 An Envoy-based gateway for Model Context Protocol (MCP) servers, enabling aggregation and routing of multiple MCP servers behind a single endpoint.
 
+## Project Status
+
+MCP Gateway is in maintenance mode. Maintainer time goes to fixing and reviewing major bugs and security issues. Enhancements are low priority and enhancement PRs will most likely not be merged. See [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a PR.
+
 ## Vision
 
 See [VISION.md](./VISION.md) for project vision and design principles.
