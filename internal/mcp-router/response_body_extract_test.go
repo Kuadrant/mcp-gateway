@@ -219,3 +219,64 @@ func TestExtractToolResponseText_EscapedInputRequired(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, inputRequired)
 }
+
+func TestExtractEventsText(t *testing.T) {
+	ev := func(data string) []byte { return []byte("event: message\ndata: " + data + "\n\n") }
+	for _, tc := range []struct {
+		name   string
+		events [][]byte
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "progress uses only the message",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"tok","progress":1,"message":"half"}}`)},
+			want:   "half",
+			wantOK: true,
+		},
+		{
+			name:   "log uses logger and every string in data",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"db","data":{"b":"two","a":["one"]}}}`)},
+			want:   "db\na\none\nb\ntwo",
+			wantOK: true,
+		},
+		{
+			name:   "elicitation uses message, url and schema",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"message":"m","url":"https://x","requestedSchema":{"properties":{"f":{"title":"t"}}}}}`)},
+			want:   "m\nhttps://x\nproperties\nf\ntitle\nt",
+			wantOK: true,
+		},
+		{
+			name:   "sampling uses system prompt and text fields only",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"systemPrompt":"sys","messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image","data":"QUJD","mimeType":"image/png"}]}],"maxTokens":5}}`)},
+			want:   "sys\na",
+			wantOK: true,
+		},
+		{
+			name:   "unknown method checks keys and values",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","method":"x/y","params":{"k":["v",1]}}`)},
+			want:   "k\nv",
+			wantOK: true,
+		},
+		{
+			name:   "events are joined in order, data-less and param-less skipped",
+			events: [][]byte{[]byte(": ping\n\n"), ev(`{"jsonrpc":"2.0","method":"x/y"}`), ev(`{"jsonrpc":"2.0","method":"x/y","params":{"a":"1"}}`), ev(`{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"2"}}`)},
+			want:   "a\n1\n2",
+			wantOK: true,
+		},
+		{
+			name:   "undecodable data fails",
+			events: [][]byte{ev(`not json`)},
+		},
+		{
+			name:   "params of the wrong shape fail",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":5}}`)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractEventsText(tc.events)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
+}

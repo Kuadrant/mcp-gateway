@@ -273,7 +273,7 @@ Requests the gateway cannot translate are still rejected. See [Fail modes](../re
 
 ### Increase the body size limit
 
-All requests to the MCP Gateway larger than `spec.maxBodyBytes` (default 5 MiB) are rejected regardless of `failMode`. On the response side, the limit applies only to responses checked by guardrails. If the response checked by guardrails is in SSE format, the limit applies per event and **not** to the entire stream. To raise the limit, for example to 10 MiB:
+All requests to the MCP Gateway larger than `spec.maxBodyBytes` (default 5 MiB) are rejected regardless of `failMode`. On the response side, the limit applies only to responses checked by guardrails. If the response checked by guardrails is in SSE format, the limit applies to the events held back for checking: everything up to the tool result, or up to an elicitation or sampling request, which is forwarded as soon as it passes. To raise the limit, for example to 10 MiB:
 
 ```bash
 kubectl patch mcpgatewayextension $MCP_GATEWAY_EXT -n $MCP_GATEWAY_NS --type merge -p '

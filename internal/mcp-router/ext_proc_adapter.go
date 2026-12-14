@@ -603,10 +603,11 @@ func (s *ExtProcServer) Process(stream extProcV3.ExternalProcessor_ProcessServer
 					toolName := mcpRequest.ToolName()
 					configIDs := mcpRequest.GuardrailsConfigIDs
 					reqID := mcpRequest.ID
-					// SSE responses hold back only the final result event and let
-					// earlier events through right away; JSON responses are held
-					// in full. withLimit caps how much we buffer here, separate
-					// from the request size check above.
+					// SSE events are held until the result arrives, except that
+					// server-to-client requests (elicitation, sampling) are
+					// released once checked; JSON responses are held in full.
+					// withLimit caps how much we buffer here, separate from the
+					// request size check above.
 					oversizedBody := []byte(buildToolError(reqID, "response body exceeds configured size limit"))
 					guardrailsBuf = newGuardrailsResponseBuffer(!responseIsJSON, reqID, func(checkCtx context.Context, unit []byte) []byte {
 						text, isError, inputRequired, ok := extractToolResponseText(unit)
@@ -635,7 +636,27 @@ func (s *ExtProcServer) Process(stream extProcV3.ExternalProcessor_ProcessServer
 							buildToolError,
 							buildRedacted,
 						)
-					}).withLimit(int(s.RoutingConfig.Load().GetMaxBodyBytes()), oversizedBody).withLogger(s.Logger, mcpRequest.ServerName)
+					}).withLimit(int(s.RoutingConfig.Load().GetMaxBodyBytes()), oversizedBody).withLogger(s.Logger, mcpRequest.ServerName).
+						withEventCheck(func(checkCtx context.Context, events [][]byte) []byte {
+							text, ok := extractEventsText(events)
+							if !ok {
+								s.Logger.ErrorContext(checkCtx, "guardrails: could not parse tool response events for check", "tool", toolName)
+								return routing.GuardrailsExtractionFailed(reqID, buildToolError)
+							}
+							// redacted requests or notifications can't be rewritten in
+							// place, so they end the call like a block.
+							return routing.CheckToolResponseGuardrails(
+								checkCtx,
+								s.RoutingConfig.Load(),
+								toolName,
+								configIDs,
+								text,
+								reqID,
+								s.Logger,
+								buildToolError,
+								routing.BlockedOnRedact(buildToolError),
+							)
+						})
 				}
 			}
 
@@ -656,10 +677,10 @@ func (s *ExtProcServer) Process(stream extProcV3.ExternalProcessor_ProcessServer
 			endOfStream := r.ResponseBody.GetEndOfStream()
 
 			// guardrails run first, ahead of the elicitation/resource rewriters:
-			// for SSE, guardrailsBuf forwards earlier control events (elicitation/
-			// create, progress) immediately and withholds only the terminal
-			// tools/call result until it is checked; for JSON, the single-document
-			// body is withheld in full until Flush. Feeding the (possibly replaced)
+			// for SSE, guardrailsBuf holds events until the result arrives and
+			// checks them before forwarding (server-to-client requests such as
+			// elicitation/create are released early, once checked); for JSON,
+			// the single-document body is withheld in full until Flush. Feeding the (possibly replaced)
 			// terminal event through the rewriters below is safe even when
 			// replaced: neither rewriter matches on an isError/redacted result,
 			// so they pass it through unchanged.

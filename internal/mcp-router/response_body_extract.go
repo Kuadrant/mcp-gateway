@@ -3,6 +3,8 @@ package mcprouter
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -149,4 +151,128 @@ func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequi
 		}
 	}
 	return texts, payload.IsError, isInputRequired(payload.ResultType), true
+}
+
+// extractEventsText joins the text a client would see in held SSE requests
+// and notifications, so it can be checked before they are forwarded. Events
+// without data (comments, keep-alives) carry nothing to check. ok is false
+// when an event can't be decoded; callers must fail closed on that.
+func extractEventsText(events [][]byte) (text []byte, ok bool) {
+	var texts []string
+	for i := range events {
+		data := sseEventData(events[i])
+		if len(data) == 0 {
+			continue
+		}
+		var msg jsonRPCMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return nil, false
+		}
+		if len(msg.Params) == 0 {
+			continue
+		}
+		if !collectParamsText(msg.Method, msg.Params, &texts) {
+			return nil, false
+		}
+	}
+	return joinTexts(texts), true
+}
+
+// collectParamsText appends the user-facing text of a request or
+// notification's params. Methods we don't recognise have every string
+// checked, keys included.
+func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool {
+	switch method {
+	case "notifications/progress":
+		var p struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Message)
+	case "notifications/message":
+		var p struct {
+			Logger string `json:"logger"`
+			Data   any    `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Logger)
+		collectStrings(p.Data, texts)
+	case "elicitation/create":
+		var p struct {
+			Message         string `json:"message"`
+			URL             string `json:"url"`
+			RequestedSchema any    `json:"requestedSchema"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Message)
+		appendNonEmpty(texts, p.URL)
+		// field names, titles and descriptions are shown to the user too
+		collectStrings(p.RequestedSchema, texts)
+	case "sampling/createMessage":
+		var p struct {
+			SystemPrompt string `json:"systemPrompt"`
+			Messages     any    `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.SystemPrompt)
+		// text content, including text nested in tool results
+		collectTextFields(p.Messages, texts)
+	default:
+		var params any
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return false
+		}
+		collectStrings(params, texts)
+	}
+	return true
+}
+
+func appendNonEmpty(texts *[]string, s string) {
+	if s != "" {
+		*texts = append(*texts, s)
+	}
+}
+
+// collectStrings appends the non-empty strings in v, object keys included,
+// in key order so the checked text is stable.
+func collectStrings(v any, texts *[]string) {
+	switch t := v.(type) {
+	case string:
+		appendNonEmpty(texts, t)
+	case []any:
+		for i := range t {
+			collectStrings(t[i], texts)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			appendNonEmpty(texts, k)
+			collectStrings(t[k], texts)
+		}
+	}
+}
+
+// collectTextFields appends every string "text" field in v, at any depth.
+func collectTextFields(v any, texts *[]string) {
+	switch t := v.(type) {
+	case []any:
+		for i := range t {
+			collectTextFields(t[i], texts)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			if s, ok := t[k].(string); ok && k == "text" {
+				appendNonEmpty(texts, s)
+				continue
+			}
+			collectTextFields(t[k], texts)
+		}
+	}
 }

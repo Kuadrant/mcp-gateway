@@ -11,9 +11,9 @@ import (
 )
 
 func TestGuardrailsResponseBuffer_SSE_ElicitationForwardedBeforeResult(t *testing.T) {
-	// the elicitation/create event must be forwarded as soon as it is
-	// received - it must not wait on the tool result, which itself may be
-	// waiting on the client's answer to this very elicitation.
+	// the elicitation/create event must be forwarded once checked - it must
+	// not wait on the tool result, which itself may be waiting on the
+	// client's answer to this very elicitation.
 	var checked [][]byte
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
 		checked = append(checked, body)
@@ -23,7 +23,7 @@ func TestGuardrailsResponseBuffer_SSE_ElicitationForwardedBeforeResult(t *testin
 	elicitEvent := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"elicitation/create\",\"params\":{}}\n\n")
 	out := buf.Process(context.Background(), elicitEvent)
 	require.Equal(t, string(elicitEvent), string(out), "elicitation event must forward immediately, unwithheld")
-	require.Empty(t, checked, "the elicitation event itself must not be sent to the guardrails checker")
+	require.Empty(t, checked, "the elicitation event goes to the event check, not the result check")
 
 	resultEvent := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n")
 	out = buf.Process(context.Background(), resultEvent)
@@ -299,7 +299,7 @@ func TestGuardrailsResponseBuffer_JSON_FlushIsIdempotent(t *testing.T) {
 func TestGuardrailsResponseBuffer_SSE_MultipleSpacesAfterDataPrefixStillChecked(t *testing.T) {
 	// per the SSE spec, only a single leading space after "data:" is
 	// stripped, so "data:  {...}" (two spaces) legitimately leaves one
-	// space before '{'. isTerminalResult must not reject this on a raw
+	// space before '{'. classifyEvent must not reject this on a raw
 	// first-byte check - json.Unmarshal tolerates the leading whitespace.
 	var checked int
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
@@ -366,38 +366,95 @@ func TestGuardrailsResponseBuffer_OverLimitAcrossMultipleChunks(t *testing.T) {
 	require.True(t, buf.done)
 }
 
-func TestGuardrailsResponseBuffer_SSE_LimitAppliesPerEventNotPerChunk(t *testing.T) {
-	// Envoy may coalesce several events into one chunk; two events each
-	// under the limit must pass even when the chunk as a whole exceeds it.
+func TestGuardrailsResponseBuffer_SSE_LimitCoversHeldEvents(t *testing.T) {
+	// held notifications count toward the limit, so an upstream can't grow
+	// the buffer by streaming many events that are each under it.
 	progress := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
 	result := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
 	limit := max(len(progress), len(result))
 	require.Greater(t, len(progress)+len(result), limit)
 
 	var checked int
+	oversized := []byte("oversized")
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
 		checked++
 		return nil
-	}).withLimit(limit, []byte("oversized"))
+	}).withLimit(limit, oversized)
 
-	out := buf.Process(context.Background(), []byte(progress+result))
-	require.Equal(t, progress+result, string(out))
-	require.Equal(t, 1, checked)
+	require.Empty(t, buf.Process(context.Background(), []byte(progress)))
+	out := buf.Process(context.Background(), []byte(result))
+	require.Equal(t, string(oversized), string(out), "held progress plus the result exceed the limit")
+	require.Zero(t, checked)
+	require.True(t, buf.done)
 }
 
-func TestGuardrailsResponseBuffer_SSE_PartialLineCountsTowardEventLimit(t *testing.T) {
-	// a complete event forwarded earlier in the chunk must not count, but
-	// the open event's partial line must.
-	progress := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
-	oversized := []byte("oversized")
+func TestGuardrailsResponseBuffer_SSE_ReleasedEventsDontCountTowardLimit(t *testing.T) {
+	// once a request has been checked and forwarded it no longer counts, but
+	// the open event's partial line does.
+	request := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"elicitation/create\",\"params\":{}}\n\n"
+	result := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
+	limit := max(len(request), len(result))
+	require.Greater(t, len(request)+len(result), limit)
+
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
 		return nil
-	}).withLimit(len(progress), oversized)
+	}).withLimit(limit, []byte("oversized"))
+	out := buf.Process(context.Background(), []byte(request+result))
+	require.Equal(t, request+result, string(out))
 
-	partial := "data: " + string(bytes.Repeat([]byte{'x'}, len(progress)))
-	out := buf.Process(context.Background(), []byte(progress+partial))
-	require.Equal(t, progress+string(oversized), string(out))
+	buf = newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		return nil
+	}).withLimit(len(request), []byte("oversized"))
+	partial := "data: " + string(bytes.Repeat([]byte{'x'}, len(request)))
+	out = buf.Process(context.Background(), []byte(request+partial))
+	require.Equal(t, request+"oversized", string(out))
 	require.True(t, buf.done)
+}
+
+func TestGuardrailsResponseBuffer_SSE_FlushChecksHeldEvents(t *testing.T) {
+	progress := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"message\":\"hi\"}}\n\n")
+	allow := func(_ context.Context, _ []byte) []byte { return nil }
+
+	// the stream ends without a result: held events are checked, then released
+	var checked [][][]byte
+	buf := newGuardrailsResponseBuffer(true, 1, allow).withEventCheck(func(_ context.Context, events [][]byte) []byte {
+		checked = append(checked, events)
+		return nil
+	})
+	require.Empty(t, buf.Process(context.Background(), progress))
+	require.Equal(t, string(progress), string(buf.Flush(context.Background())))
+	require.Len(t, checked, 1)
+	require.Empty(t, buf.Flush(context.Background()), "flush is idempotent")
+
+	// a blocked held event replaces everything, including an unterminated trailer
+	var resultChecked bool
+	buf = newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		resultChecked = true
+		return nil
+	}).withEventCheck(func(_ context.Context, _ [][]byte) []byte {
+		return []byte("blocked")
+	})
+	require.Empty(t, buf.Process(context.Background(), progress))
+	require.Empty(t, buf.Process(context.Background(), []byte("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")))
+	require.Equal(t, "blocked", string(buf.Flush(context.Background())))
+	require.False(t, resultChecked, "nothing after a blocked event is checked or forwarded")
+}
+
+func TestGuardrailsResponseBuffer_SSE_HeldEventsCheckedTogether(t *testing.T) {
+	// everything held before a request is checked in one call, in order
+	progress := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n")
+	request := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n")
+	var checked [][][]byte
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		return nil
+	}).withEventCheck(func(_ context.Context, events [][]byte) []byte {
+		checked = append(checked, events)
+		return nil
+	})
+	out := buf.Process(context.Background(), append(append([]byte{}, progress...), request...))
+	require.Equal(t, string(progress)+string(request), string(out))
+	require.Len(t, checked, 1)
+	require.Equal(t, [][]byte{progress, request}, checked[0])
 }
 
 func TestGuardrailsResponseBuffer_SSEDeclaredButRawJSONBody_WithheldInFull(t *testing.T) {
