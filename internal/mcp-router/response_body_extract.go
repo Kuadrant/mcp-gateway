@@ -223,8 +223,9 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 			return false
 		}
 		appendNonEmpty(texts, p.SystemPrompt)
-		// text content, including text nested in tool results
-		collectTextFields(p.Messages, texts)
+		// everything the model reads, including tool_use input and tool
+		// results; image and audio data isn't text
+		collectNonMediaStrings(p.Messages, texts)
 	default:
 		var params any
 		if err := json.Unmarshal(raw, &params); err != nil {
@@ -259,20 +260,23 @@ func collectStrings(v any, texts *[]string) {
 	}
 }
 
-// collectTextFields appends every string "text" field in v, at any depth.
-func collectTextFields(v any, texts *[]string) {
+// collectNonMediaStrings is collectStrings, skipping image and audio
+// content blocks.
+func collectNonMediaStrings(v any, texts *[]string) {
 	switch t := v.(type) {
 	case []any:
 		for i := range t {
-			collectTextFields(t[i], texts)
+			collectNonMediaStrings(t[i], texts)
 		}
 	case map[string]any:
-		for _, k := range slices.Sorted(maps.Keys(t)) {
-			if s, ok := t[k].(string); ok && k == "text" {
-				appendNonEmpty(texts, s)
-				continue
-			}
-			collectTextFields(t[k], texts)
+		if typ, _ := t["type"].(string); typ == "image" || typ == "audio" {
+			return
 		}
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			appendNonEmpty(texts, k)
+			collectNonMediaStrings(t[k], texts)
+		}
+	default:
+		collectStrings(v, texts)
 	}
 }

@@ -57,9 +57,8 @@ func newGuardrailsResponseBuffer(sse bool, requestID any, check func(context.Con
 
 // withLimit caps how many bytes we'll buffer (0 means no cap): everything
 // held and not yet released for SSE, or the whole body when withholding
-// JSON. Once that grows past
-// the limit we stop buffering and send oversized instead, so a broken or
-// malicious upstream can't use unlimited memory.
+// JSON. Once that grows past the limit we stop buffering and send oversized
+// instead, so a broken or malicious upstream can't use unlimited memory.
 func (g *guardrailsResponseBuffer) withLimit(maxBytes int, oversized []byte) *guardrailsResponseBuffer {
 	g.maxBytes = maxBytes
 	g.oversized = oversized

@@ -247,9 +247,9 @@ func TestExtractEventsText(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:   "sampling uses system prompt and text fields only",
-			events: [][]byte{ev(`{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"systemPrompt":"sys","messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image","data":"QUJD","mimeType":"image/png"}]}],"maxTokens":5}}`)},
-			want:   "sys\na",
+			name:   "sampling uses system prompt and messages, skipping media",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"systemPrompt":"sys","messages":[{"content":{"type":"image","data":"QUJD"}},{"content":{"input":{"q":"b"}}}],"maxTokens":5}}`)},
+			want:   "sys\ncontent\ncontent\ninput\nq\nb",
 			wantOK: true,
 		},
 		{

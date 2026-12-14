@@ -1950,7 +1950,7 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 	progress := notification("notifications/progress", `{"progressToken":"p1","progress":1,"message":"working"}`)
 	elicit := request("elicitation/create", `{"message":"pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string"}}}}`)
 	result := event(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"done"}],"resultType":"complete"}}`)
-	allowAll := &blockContainingChecker{word: "\x00"}
+	allowAll := &allowAllChecker{}
 	blockSecret := &blockContainingChecker{word: "secret"}
 
 	type chunk struct{ in, want string }

@@ -230,10 +230,10 @@ See [streamed body processing](../router-2026-07-28/streamed-body-processing.md)
 Events are held until the tool result arrives, so nothing reaches the client unchecked:
 
 1. Notifications (progress, logs) are held. Their client-facing text is extracted: progress `message`, log `logger` and `data`, and every string (keys included) for methods the router doesn't recognise
-2. Server-to-client requests (`elicitation/create`, `sampling/createMessage`, or any event with a `method` and an `id`) are checked together with everything held before them and then released at once, because the upstream waits on the client's answer and holding them would deadlock the call. Elicitation checks `message`, `url` and `requestedSchema`; sampling checks `systemPrompt` and the `text` content of `messages`
+2. Server-to-client requests (`elicitation/create`, `sampling/createMessage`, or any event with a `method` and an `id`) are checked together with everything held before them and then released at once, because the upstream waits on the client's answer and holding them would deadlock the call. Elicitation checks `message`, `url` and `requestedSchema`; sampling checks `systemPrompt` and every string in `messages` except image and audio content
 3. The result: held events are checked, then the result's `content[].text`. On pass, all are released in order
 4. On block or redact of a held event: the call ends with a tool error and nothing after it is forwarded (a request or notification can't be rewritten in place)
-5. Held bytes exceed `maxBodyBytes`: 413
+5. Held bytes exceed `maxBodyBytes`: the call ends with a tool error (the response headers have already been sent, so the status can't change)
 
 Events without data (comments, keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout.
 
