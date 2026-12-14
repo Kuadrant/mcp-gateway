@@ -2,6 +2,12 @@
 
 Thanks for your interest in contributing. Read this document before opening issues or pull requests.
 
+## Maintenance Mode
+
+MCP Gateway is in maintenance mode. Maintainer time goes to fixing and reviewing major bugs and security issues. Enhancements are low priority and enhancement PRs will most likely not be merged, even with a linked issue.
+
+Bugfixes, security patches and fixes for flaky tests are welcome. If you want to work on a new feature, refactor or other non-bugfix change, check with maintainers on the issue first.
+
 ## Submitting Pull Requests
 
 Feature, planned or speculative work must reference an existing GitHub issue. PRs for such work without a linked issue will be closed.
