@@ -642,3 +642,32 @@ func TestGuardrailsResponseBuffer_SSE_LimitCountsDelimiter(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardrailsResponseBuffer_SSE_BOMOnlyStrippedAtStreamStart(t *testing.T) {
+	// a BOM before a later line is not stripped by clients, so that line
+	// isn't data to them. Reading it as data would let a hidden duplicate
+	// "result" key swap what gets checked for what the client sees.
+	hidden := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}\n" +
+		"\xEF\xBB\xBFdata: ,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"safe\"}]}\n" +
+		"data: }\n\n"
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"first event", hidden},
+		{"after stream-leading BOM", "\xEF\xBB\xBF" + hidden},
+		{"after earlier event", ": ping\n\n" + hidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
+				text, _, _, ok := extractToolResponseText(body)
+				if !ok || bytes.Contains(text, []byte("secret")) {
+					return []byte("blocked")
+				}
+				return nil
+			})
+			out := append(buf.Process(context.Background(), []byte(tc.input)), buf.Flush(context.Background())...)
+			require.True(t, strings.HasSuffix(string(out), "blocked"), "got %q", out)
+		})
+	}
+}

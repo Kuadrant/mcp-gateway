@@ -22,6 +22,7 @@ var utf8BOM = []byte("\xEF\xBB\xBF")
 type guardrailsResponseBuffer struct {
 	sse         bool
 	sseDetected bool // true once the first non-whitespace byte has settled sse's real framing
+	bomHandled  bool // true once a stream-leading BOM, if any, has been dropped
 	rawJSON     bool // declared sse, but the body is a bare JSON document
 
 	unconsumed []byte // bytes not yet forming a complete '\n'-terminated line
@@ -124,6 +125,17 @@ func (g *guardrailsResponseBuffer) Process(ctx context.Context, chunk []byte) []
 			return g.reject()
 		}
 		return nil
+	}
+
+	if !g.bomHandled {
+		// clients ignore one BOM at the very start of the stream, and only
+		// there, so drop it here the same way: data lines must be read
+		// exactly as the client reads them
+		if len(g.unconsumed) < len(utf8BOM) && bytes.HasPrefix(utf8BOM, g.unconsumed) {
+			return nil // may be a BOM split across chunks
+		}
+		g.unconsumed = bytes.TrimPrefix(g.unconsumed, utf8BOM)
+		g.bomHandled = true
 	}
 
 	var output []byte
@@ -415,9 +427,7 @@ func sseEventData(event []byte) []byte {
 			line = remaining[:idx]
 			remaining = remaining[idx+1:]
 		}
-		// clients strip a stream-leading BOM; stripping it from any line
-		// can only make us check more, never less
-		trimmed := bytes.TrimPrefix(bytes.TrimSpace(line), utf8BOM)
+		trimmed := bytes.TrimSpace(line)
 		if !bytes.HasPrefix(trimmed, dataPrefix) {
 			continue
 		}
