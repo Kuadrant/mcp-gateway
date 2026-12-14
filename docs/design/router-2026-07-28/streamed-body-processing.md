@@ -85,14 +85,14 @@ For `2025-11-25`, the router sets `:authority` and calls `ClearRouteCache` in th
   Request Headers → routing decision + ModeOverride(STREAMED, FULL_DUPLEX_STREAMED, ResponseTrailers: SEND)
   Request Body    → stream chunks, strip prefix
   Response Headers→ pass-through
-  Response Body   → FULL_DUPLEX_STREAMED: SSE held and checked until the result, JSON accumulate full body
+  Response Body   → FULL_DUPLEX_STREAMED: SSE held and checked, released at the result or a server-to-client request, JSON accumulate full body
   Response Trailers→ SEND (required by FULL_DUPLEX_STREAMED for end-of-stream signalling)
 
 2025-11-25 client (guardrails):
   Request Headers → protocol selection only
   Request Body    → BUFFERED, parse JSON-RPC, routing decision, :authority set
   Response Headers→ session ID rewrite
-  Response Body   → FULL_DUPLEX_STREAMED: SSE held and checked until the result, JSON accumulate full body
+  Response Body   → FULL_DUPLEX_STREAMED: SSE held and checked, released at the result or a server-to-client request, JSON accumulate full body
   Response Trailers→ SEND (required by FULL_DUPLEX_STREAMED for end-of-stream signalling)
 ```
 
@@ -104,6 +104,6 @@ When guardrails are configured, the router sets `ResponseBodyMode` to `FULL_DUPL
 
 > **Why not static `FULL_DUPLEX_STREAMED`:** Envoy's [`allow_mode_override`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/ext_proc.proto) docs state "Mode override is not supported if the body send mode is `FULL_DUPLEX_STREAMED`." Tested against Envoy v1.33. 
 
-`FULL_DUPLEX_STREAMED` sends response body chunks to ext_proc without waiting for each response, allowing the router to forward chunks to the guardrails service without stalling the upstream read. Envoy [requires](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/processing_mode.proto) `ResponseTrailerMode: SEND` when using `FULL_DUPLEX_STREAMED` — trailers (or `end_of_stream` on the last body chunk) signal that the complete body has arrived. The handling depends on response type: SSE events (`text/event-stream`) are held and checked until the result arrives (server-to-client requests are released once checked), while JSON responses (`application/json`) are accumulated in full (bounded by `maxBodyBytes`) before sending to guardrails. See the [guardrails design](../guardrails/guardrails-design.md) for details.
+`FULL_DUPLEX_STREAMED` sends response body chunks to ext_proc without waiting for each response, allowing the router to forward chunks to the guardrails service without stalling the upstream read. Envoy [requires](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/processing_mode.proto) `ResponseTrailerMode: SEND` when using `FULL_DUPLEX_STREAMED` — trailers (or `end_of_stream` on the last body chunk) signal that the complete body has arrived. The handling depends on response type: SSE events (`text/event-stream`) are held and checked until the result arrives (a server-to-client request is checked together with the events held before it, and they are released at once), while JSON responses (`application/json`) are accumulated in full (bounded by `maxBodyBytes`) before sending to guardrails. See the [guardrails design](../guardrails/guardrails-design.md) for details.
 
 The primary integration target is [NeMo Guardrails](https://docs.nvidia.com/nemo/guardrails/reference/guardrails-api-server/chat-completions/chat-completions), which exposes an OpenAI-compatible `POST /v1/chat/completions` endpoint.

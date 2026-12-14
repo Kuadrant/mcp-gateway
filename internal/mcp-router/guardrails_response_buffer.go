@@ -10,6 +10,8 @@ import (
 // maxLoggedIDLen caps upstream-controlled ids in debug logs.
 const maxLoggedIDLen = 64
 
+var utf8BOM = []byte("\xEF\xBB\xBF")
+
 // guardrailsResponseBuffer holds back a tools/call response until guardrails
 // has checked it, so nothing reaches the client unchecked. SSE events are
 // held until the tool result arrives, except that a server-to-client request
@@ -146,6 +148,9 @@ func (g *guardrailsResponseBuffer) Process(ctx context.Context, chunk []byte) []
 		g.eventBytes = nil
 
 		kind, respID := classifyEvent(event)
+		if kind != eventEmpty && g.exceeds(g.heldBytes+len(event)) {
+			return append(output, g.reject()...)
+		}
 		switch kind {
 		case eventEmpty:
 			// keep-alives carry nothing the client sees: forward them so a
@@ -203,6 +208,13 @@ func (g *guardrailsResponseBuffer) Flush(ctx context.Context) []byte {
 	remaining := append(g.eventBytes, g.unconsumed...)
 	g.eventBytes = nil
 	g.unconsumed = nil
+	if g.sse && len(remaining) > 0 {
+		// count the delimiter added here, as Process does for complete events
+		remaining = addDelimiter(remaining)
+		if g.exceeds(g.heldBytes + len(remaining)) {
+			return g.reject()
+		}
+	}
 	released, blocked := g.release(ctx)
 	g.done = true
 	if blocked || len(remaining) == 0 {
@@ -234,13 +246,18 @@ func (g *guardrailsResponseBuffer) frameRawJSON(ctx context.Context, body []byte
 	return append(append([]byte("event: message\ndata: "), rewritten...), '\n', '\n')
 }
 
-// terminateEvent completes an event cut off before its blank-line delimiter
-// and, if it is the tool result, normalizes its id.
-func (g *guardrailsResponseBuffer) terminateEvent(ctx context.Context, event []byte) []byte {
+// addDelimiter completes an event cut off before its blank-line delimiter.
+func addDelimiter(event []byte) []byte {
 	if !bytes.HasSuffix(event, []byte("\n")) {
 		event = append(event, '\n')
 	}
-	event = append(event, '\n')
+	return append(event, '\n')
+}
+
+// terminateEvent handles an event that was cut off before its blank-line
+// delimiter (already added by addDelimiter) and, if it is the tool result,
+// normalizes its id.
+func (g *guardrailsResponseBuffer) terminateEvent(ctx context.Context, event []byte) []byte {
 	kind, respID := classifyEvent(event)
 	g.logRepair(ctx, "guardrails: terminated SSE tool response missing its blank-line delimiter", respID)
 	if kind == eventResult {
@@ -398,7 +415,9 @@ func sseEventData(event []byte) []byte {
 			line = remaining[:idx]
 			remaining = remaining[idx+1:]
 		}
-		trimmed := bytes.TrimSpace(line)
+		// clients strip a stream-leading BOM; stripping it from any line
+		// can only make us check more, never less
+		trimmed := bytes.TrimPrefix(bytes.TrimSpace(line), utf8BOM)
 		if !bytes.HasPrefix(trimmed, dataPrefix) {
 			continue
 		}

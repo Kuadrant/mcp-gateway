@@ -586,3 +586,59 @@ func TestGuardrailsResponseBuffer_NoLogForWellFormedResponse(t *testing.T) {
 	buf.Flush(context.Background())
 	require.Empty(t, logs.String())
 }
+
+func TestGuardrailsResponseBuffer_SSE_BOMPrefixedResultChecked(t *testing.T) {
+	// clients strip a stream-leading BOM, so a result behind one must still
+	// be recognised as the result and checked, not passed on as a keep-alive.
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"whole", []string{"\xEF\xBB\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+		{"split BOM", []string{"\xEF\xBB", "\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+		{"no BOM", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+				return []byte("blocked")
+			})
+			var out []byte
+			for _, c := range tc.chunks {
+				out = append(out, buf.Process(context.Background(), []byte(c))...)
+			}
+			out = append(out, buf.Flush(context.Background())...)
+			require.Equal(t, "blocked", string(out))
+		})
+	}
+}
+
+func TestGuardrailsResponseBuffer_SSE_LimitCountsDelimiter(t *testing.T) {
+	// the limit covers the whole event, including the blank line that ends it
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n"
+	allow := func(_ context.Context, _ []byte) []byte { return nil }
+	for _, tc := range []struct {
+		name   string
+		limit  int
+		flush  bool // stream ends before the blank line arrives
+		wantOK bool
+	}{
+		{"complete event at the limit", len(result) + 1, false, true},
+		{"complete event over the limit", len(result), false, false},
+		{"flushed tail at the limit", len(result) + 1, true, true},
+		{"flushed tail over the limit", len(result), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, allow).withLimit(tc.limit, []byte("oversized"))
+			in := result + "\n"
+			if tc.flush {
+				in = result
+			}
+			out := append(buf.Process(context.Background(), []byte(in)), buf.Flush(context.Background())...)
+			if tc.wantOK {
+				require.Equal(t, result+"\n", string(out))
+			} else {
+				require.Equal(t, "oversized", string(out))
+			}
+		})
+	}
+}
