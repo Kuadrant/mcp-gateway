@@ -904,9 +904,14 @@ kuadrant-install-local: load-image kuadrant-install ## Install Kuadrant and have
 # the tag does not change between builds, so restart to pick up a new one
 	kubectl rollout restart deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE)
 	kubectl rollout status deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE) --timeout=$(WAIT_TIME)
-# last, so a failure above never leaves the cluster without a controller
-	if kubectl get deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) >/dev/null 2>&1; then \
-		kubectl scale deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) --replicas=0; \
+# last, so a failure above keeps the local controller running
+# skipped when both use the same namespace, since that controller is the operator's own
+	if [ "$(MCP_GATEWAY_NAMESPACE)" != "$(KUADRANT_NAMESPACE)" ]; then \
+		if kubectl get deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) >/dev/null 2>&1; then \
+			kubectl scale deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) --replicas=0; \
+		fi; \
+	else \
+		echo "skipping scale-down: the gateway and Kuadrant share namespace $(KUADRANT_NAMESPACE)"; \
 	fi
 
 .PHONY: kuadrant-status
