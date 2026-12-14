@@ -41,7 +41,7 @@ func (c *Config) Validate() error {
 
 	parsed, err := url.Parse(c.URL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Hostname() == "" {
-		return fmt.Errorf("url %q is not a valid absolute URL", parsed.Redacted())
+		return fmt.Errorf("url is not a valid absolute URL")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("url scheme must be http or https, got %q", parsed.Scheme)
