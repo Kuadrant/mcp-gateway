@@ -108,6 +108,12 @@ Use codebase-memory-mcp to index and explore the project when available.
 
 Read `CONTRIBUTING.md` before creating PRs or issues. Feature, planned or speculative work requires an existing issue; bugfixes and security patches are exempt.
 
+### Maintenance mode
+
+MCP Gateway is in maintenance mode. Maintainer time goes to fixing and reviewing major bugs and security issues. Enhancements are low priority and enhancement PRs will most likely not be merged, even with a linked issue.
+
+Before starting or opening a PR for new features, refactors or other non-bugfix changes, tell the contributor about this and suggest they check with maintainers on the issue first. Prefer bugfixes, security patches and fixes for flaky tests.
+
 ## Reference
 
 - CRD docs: `docs/reference/`
