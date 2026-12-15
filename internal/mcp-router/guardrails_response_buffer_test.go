@@ -659,6 +659,11 @@ func TestGuardrailsResponseBuffer_SSE_AmbiguousEventsFailClosed(t *testing.T) {
 		{"lone CR after a comment", []string{": ka\r" + result + "\n\n"}},
 		{"lone CR inside data", []string{"data: {\"jsonrpc\":\"2.0\",\r\"id\":1}\n\n"}},
 		{"lone CR in the flushed tail", []string{": ka\r" + result}},
+		{"indented data line", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}\n" +
+			" data: ,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"safe\"}]}\ndata: }\n\n"}},
+		{"tab-indented data line", []string{"\tdata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n"}},
+		{"line of spaces inside an event", []string{"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n \n" + result + "\n\n"}},
+		{"indented line in the flushed tail", []string{" " + result}},
 		{"after a held notification", []string{"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n", ": ka\r" + result + "\n\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -695,4 +700,18 @@ func TestGuardrailsResponseBuffer_SSE_OnlyCommentsForwardedUnchecked(t *testing.
 	}
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil })
 	require.Equal(t, ": a\n: b\r\n\n", string(buf.Process(context.Background(), []byte(": a\n: b\r\n\n"))))
+}
+
+func TestGuardrailsResponseBuffer_SSE_OnlyEmptyLineEndsEvent(t *testing.T) {
+	// clients only end an event on an empty line, so a line of other
+	// whitespace stays inside it and the data is read as one message
+	in := "data: {\"jsonrpc\":\"2.0\",\n\f\ndata: \"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}}\n\n"
+	var checked []byte
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
+		checked = body
+		return nil
+	})
+	out := append(buf.Process(context.Background(), []byte(in)), buf.Flush(context.Background())...)
+	require.Equal(t, in, string(out))
+	require.Contains(t, string(checked), "secret")
 }

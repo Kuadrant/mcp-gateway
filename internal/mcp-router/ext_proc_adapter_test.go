@@ -2073,6 +2073,15 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 			checker: allowAll,
 			chunks:  []chunk{{progress, ""}, {": ka\r" + strings.TrimPrefix(result, "event: message\n"), "FAILED"}},
 		},
+		{
+			name:    "indented data line hiding a duplicate key fails closed",
+			checker: blockSecret,
+			chunks: []chunk{
+				{"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"elicitation/create\",\"params\":{\"message\":\"secret\"}\n" +
+					" data: ,\"params\":{\"message\":\"safe\"}\ndata: }\n\n", "FAILED"},
+				{result, ""},
+			},
+		},
 	} {
 		for _, proto := range []struct {
 			name    string

@@ -156,7 +156,9 @@ func (g *guardrailsResponseBuffer) Process(ctx context.Context, chunk []byte) []
 		line := g.unconsumed[:idx+1]
 		g.unconsumed = g.unconsumed[idx+1:]
 
-		if len(bytes.TrimSpace(line)) != 0 {
+		// only an empty line ends an event: clients treat a line of spaces
+		// as a field, so it stays in the event (and fails it closed)
+		if len(bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))) != 0 {
 			g.eventBytes = append(g.eventBytes, line...)
 			if g.exceeds(g.heldBytes + len(g.eventBytes)) {
 				return append(output, g.reject()...)
@@ -384,9 +386,11 @@ const (
 
 // classifyEvent reports what kind of message event is, and for the tool
 // result its id. Only an event made of comment lines is forwarded without a
-// check. A lone CR, or a BOM at the start of a line, is read differently by
-// different clients (some split lines on a lone CR, some don't), so there's
-// no single reading to check and the event fails closed. Even a missing or
+// check. A lone CR, a BOM at the start of a line, or a line starting with a
+// space or tab is read differently by different clients (some split lines on
+// a lone CR, some don't; clients match field names exactly, but rewriters
+// further down re-emit trimmed lines), so there's no single reading to check
+// and the event fails closed. Even a missing or
 // mismatched result id doesn't skip the check, since this stream only ever
 // carries this one client's request. Data that isn't JSON-RPC can't be ruled
 // out as the result, so it is treated as one and the check fails it closed.
@@ -396,7 +400,8 @@ func classifyEvent(event []byte) (eventKind, any) {
 		line, after, _ := bytes.Cut(rest, []byte("\n"))
 		rest = after
 		line = bytes.TrimSuffix(line, []byte("\r"))
-		if bytes.IndexByte(line, '\r') >= 0 || bytes.HasPrefix(line, utf8BOM) {
+		if bytes.IndexByte(line, '\r') >= 0 || bytes.HasPrefix(line, utf8BOM) ||
+			(len(line) > 0 && (line[0] == ' ' || line[0] == '\t')) {
 			return eventMalformed, nil
 		}
 		if len(line) > 0 && line[0] != ':' {
@@ -467,14 +472,12 @@ func sseEventData(event []byte) []byte {
 			line = remaining[:idx]
 			remaining = remaining[idx+1:]
 		}
-		trimmed := bytes.TrimSpace(line)
+		// field names match at column zero, as clients match them
+		trimmed := bytes.TrimSuffix(line, []byte("\r"))
 		if !bytes.HasPrefix(trimmed, dataPrefix) {
 			continue
 		}
-		data := bytes.TrimPrefix(trimmed, dataPrefix)
-		if len(data) > 0 && data[0] == ' ' {
-			data = data[1:]
-		}
+		data := bytes.TrimSpace(bytes.TrimPrefix(trimmed, dataPrefix)) // as go-sdk trims the value
 		parts = append(parts, data)
 	}
 	if len(parts) == 0 {
