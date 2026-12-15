@@ -42,6 +42,8 @@ type guardrailsResponseBuffer struct {
 	maxBytes  int    // upper bound on buffered bytes; 0 means unbounded
 	oversized []byte // forwarded in place of withheld content once maxBytes is exceeded
 
+	malformed []byte // forwarded in place of an event clients could read differently
+
 	logger     *slog.Logger // optional; logs repaired upstream responses at debug
 	serverName string
 }
@@ -62,6 +64,14 @@ func newGuardrailsResponseBuffer(sse bool, requestID any, check func(context.Con
 func (g *guardrailsResponseBuffer) withLimit(maxBytes int, oversized []byte) *guardrailsResponseBuffer {
 	g.maxBytes = maxBytes
 	g.oversized = oversized
+	return g
+}
+
+// withMalformed sets what is forwarded in place of an event that clients
+// could read differently from us (see classifyEvent). Everything held is
+// dropped with it and the response ends, so it fails closed.
+func (g *guardrailsResponseBuffer) withMalformed(malformed []byte) *guardrailsResponseBuffer {
+	g.malformed = malformed
 	return g
 }
 
@@ -159,15 +169,17 @@ func (g *guardrailsResponseBuffer) Process(ctx context.Context, chunk []byte) []
 		g.eventBytes = nil
 
 		kind, respID := classifyEvent(event)
-		if kind != eventEmpty && g.exceeds(g.heldBytes+len(event)) {
+		if kind != eventComment && g.exceeds(g.heldBytes+len(event)) {
 			return append(output, g.reject()...)
 		}
 		switch kind {
-		case eventEmpty:
+		case eventComment:
 			// keep-alives carry nothing the client sees: forward them so a
 			// long call isn't cut by an idle timeout
 			output = append(output, event...)
 			continue
+		case eventMalformed:
+			return append(output, g.failClosed()...)
 		case eventNotification:
 			g.hold(event)
 			continue
@@ -224,6 +236,9 @@ func (g *guardrailsResponseBuffer) Flush(ctx context.Context) []byte {
 		remaining = addDelimiter(remaining)
 		if g.exceeds(g.heldBytes + len(remaining)) {
 			return g.reject()
+		}
+		if kind, _ := classifyEvent(remaining); kind == eventMalformed {
+			return g.failClosed()
 		}
 	}
 	released, blocked := g.release(ctx)
@@ -315,6 +330,13 @@ func (g *guardrailsResponseBuffer) reject() []byte {
 	return g.oversized
 }
 
+// failClosed drops everything held and returns malformed in its place,
+// ending the response like reject.
+func (g *guardrailsResponseBuffer) failClosed() []byte {
+	g.reject()
+	return g.malformed
+}
+
 // hold keeps a complete event back until it can be checked.
 func (g *guardrailsResponseBuffer) hold(event []byte) {
 	g.held = append(g.held, event)
@@ -353,21 +375,40 @@ func (g *guardrailsResponseBuffer) resolve(ctx context.Context, body []byte) []b
 type eventKind int
 
 const (
-	eventEmpty        eventKind = iota // no data: a comment or keep-alive
-	eventNotification                  // no id: nothing waits on it
+	eventComment      eventKind = iota // only comment lines: a keep-alive
+	eventMalformed                     // clients could read it differently from us
+	eventNotification                  // no id, or no data: nothing waits on it
 	eventRequest                       // method and id: the upstream waits on the client's answer
 	eventResult                        // the tool result
 )
 
 // classifyEvent reports what kind of message event is, and for the tool
-// result its id. Even a missing or mismatched result id doesn't skip the
-// check, since this stream only ever carries this one client's request.
-// Data that isn't JSON-RPC can't be ruled out as the result, so it is
-// treated as one and the check fails it closed.
+// result its id. Only an event made of comment lines is forwarded without a
+// check. A lone CR, or a BOM at the start of a line, is read differently by
+// different clients (some split lines on a lone CR, some don't), so there's
+// no single reading to check and the event fails closed. Even a missing or
+// mismatched result id doesn't skip the check, since this stream only ever
+// carries this one client's request. Data that isn't JSON-RPC can't be ruled
+// out as the result, so it is treated as one and the check fails it closed.
 func classifyEvent(event []byte) (eventKind, any) {
+	comment := true
+	for rest := event; len(rest) > 0; {
+		line, after, _ := bytes.Cut(rest, []byte("\n"))
+		rest = after
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if bytes.IndexByte(line, '\r') >= 0 || bytes.HasPrefix(line, utf8BOM) {
+			return eventMalformed, nil
+		}
+		if len(line) > 0 && line[0] != ':' {
+			comment = false
+		}
+	}
+	if comment {
+		return eventComment, nil
+	}
 	data := sseEventData(event)
 	if len(data) == 0 {
-		return eventEmpty, nil
+		return eventNotification, nil // fields but no data: held, nothing to check
 	}
 	var msg jsonRPCMessage
 	if err := json.Unmarshal(data, &msg); err != nil {

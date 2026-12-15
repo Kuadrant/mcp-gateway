@@ -637,6 +637,7 @@ func (s *ExtProcServer) Process(stream extProcV3.ExternalProcessor_ProcessServer
 							buildRedacted,
 						)
 					}).withLimit(int(s.RoutingConfig.Load().GetMaxBodyBytes()), oversizedBody).withLogger(s.Logger, mcpRequest.ServerName).
+						withMalformed(routing.GuardrailsExtractionFailed(reqID, buildToolError)).
 						withEventCheck(func(checkCtx context.Context, events [][]byte) []byte {
 							text, ok := extractEventsText(events)
 							if !ok {

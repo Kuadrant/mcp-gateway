@@ -224,8 +224,8 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 		}
 		appendNonEmpty(texts, p.SystemPrompt)
 		// everything the model reads, including tool_use input and tool
-		// results; image and audio data isn't text
-		collectNonMediaStrings(p.Messages, texts)
+		// results; image and audio content blocks aren't text
+		collectSamplingMessages(p.Messages, texts)
 	default:
 		var params any
 		if err := json.Unmarshal(raw, &params); err != nil {
@@ -260,23 +260,51 @@ func collectStrings(v any, texts *[]string) {
 	}
 }
 
-// collectNonMediaStrings is collectStrings, skipping image and audio
-// content blocks.
-func collectNonMediaStrings(v any, texts *[]string) {
-	switch t := v.(type) {
-	case []any:
-		for i := range t {
-			collectNonMediaStrings(t[i], texts)
+// collectSamplingMessages is collectStrings for sampling messages, except
+// that image and audio content blocks are skipped. Only objects in a content
+// position count as blocks, so tool_use input is always checked in full.
+func collectSamplingMessages(v any, texts *[]string) {
+	msgs, ok := v.([]any)
+	if !ok {
+		collectStrings(v, texts)
+		return
+	}
+	for i := range msgs {
+		collectWithContent(msgs[i], texts)
+	}
+}
+
+// collectWithContent collects a message or content block, treating the value
+// under its "content" key as content blocks.
+func collectWithContent(v any, texts *[]string) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		collectStrings(v, texts)
+		return
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		appendNonEmpty(texts, k)
+		if k == "content" {
+			collectContentBlocks(m[k], texts)
+			continue
 		}
-	case map[string]any:
-		if typ, _ := t["type"].(string); typ == "image" || typ == "audio" {
+		collectStrings(m[k], texts)
+	}
+}
+
+// collectContentBlocks collects one content block or a list of them,
+// skipping image and audio blocks. Tool results nest their own content.
+func collectContentBlocks(v any, texts *[]string) {
+	if list, ok := v.([]any); ok {
+		for i := range list {
+			collectContentBlocks(list[i], texts)
+		}
+		return
+	}
+	if m, ok := v.(map[string]any); ok {
+		if typ, _ := m["type"].(string); typ == "image" || typ == "audio" {
 			return
 		}
-		for _, k := range slices.Sorted(maps.Keys(t)) {
-			appendNonEmpty(texts, k)
-			collectNonMediaStrings(t[k], texts)
-		}
-	default:
-		collectStrings(v, texts)
 	}
+	collectWithContent(v, texts)
 }

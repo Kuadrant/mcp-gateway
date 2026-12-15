@@ -253,6 +253,12 @@ func TestExtractEventsText(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name:   "sampling checks tool_use input even when it looks like media",
+			events: [][]byte{ev(`{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[{"content":{"input":{"type":"image","text":"secret"}}},{"content":[{"type":"tool_result","content":[{"type":"audio","data":"QUJD"},{"type":"text","text":"t"}]}]}],"maxTokens":5}}`)},
+			want:   "content\ninput\ntext\nsecret\ntype\nimage\ncontent\ncontent\ntext\nt\ntype\ntext\ntype\ntool_result",
+			wantOK: true,
+		},
+		{
 			name:   "unknown method checks keys and values",
 			events: [][]byte{ev(`{"jsonrpc":"2.0","method":"x/y","params":{"k":["v",1]}}`)},
 			want:   "k\nv",

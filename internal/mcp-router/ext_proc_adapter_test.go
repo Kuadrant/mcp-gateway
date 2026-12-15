@@ -2068,14 +2068,20 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 			checker: allowAll,
 			chunks:  []chunk{{progress + ": ping\n\n", ": ping\n\n"}, {result, progress + result}},
 		},
+		{
+			name:    "event clients read differently fails closed",
+			checker: allowAll,
+			chunks:  []chunk{{progress, ""}, {": ka\r" + strings.TrimPrefix(result, "event: message\n"), "FAILED"}},
+		},
 	} {
 		for _, proto := range []struct {
 			name    string
 			headers mockProcessServerMessageAndErr
 			blocked string
+			failed  string
 		}{
-			{"2025", requestHeadersStep(), routing.BuildSSEToolError(1, "blocked by guardrails")},
-			{"2026", requestHeadersStep202607(), routing.BuildSSE202607ToolError(1, "blocked by guardrails")},
+			{"2025", requestHeadersStep(), routing.BuildSSEToolError(1, "blocked by guardrails"), string(routing.GuardrailsExtractionFailed(1, routing.BuildSSEToolError))},
+			{"2026", requestHeadersStep202607(), routing.BuildSSE202607ToolError(1, "blocked by guardrails"), string(routing.GuardrailsExtractionFailed(1, routing.BuildSSE202607ToolError))},
 		} {
 			t.Run(proto.name+"/"+tc.name, func(t *testing.T) {
 				cache, err := session.NewCache()
@@ -2101,7 +2107,7 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 				steps := append([]mockProcessServerMessageAndErr{proto.headers},
 					guardrailsResponseSteps(toolCallBody, nil, nil, "text/event-stream")[:2]...)
 				for i, c := range tc.chunks {
-					want := []byte(strings.ReplaceAll(c.want, "BLOCKED", proto.blocked))
+					want := []byte(strings.NewReplacer("BLOCKED", proto.blocked, "FAILED", proto.failed).Replace(c.want))
 					if len(want) == 0 {
 						want = nil
 					}

@@ -235,7 +235,7 @@ Events are held until the tool result arrives, so nothing reaches the client unc
 4. On block or redact of a held event: the call ends with a tool error and nothing after it is forwarded (a request or notification can't be rewritten in place)
 5. Held bytes exceed `maxBodyBytes`: the call ends with a tool error (the response headers have already been sent, so the status can't change)
 
-Events without data (comments, keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout.
+Events made only of comment lines (keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout. Any other event is held, including one with fields but no data. An event with a lone CR, or a BOM at the start of a line, fails closed with a tool error, because clients don't all read those the same way.
 
 #### JSON responses (`application/json`)
 
@@ -255,21 +255,29 @@ sequenceDiagram
     Envoy->>Backend: tools/call (after request guardrails pass)
 
     alt SSE response
-        Backend-->>Envoy: SSE event 1
+        Backend-->>Envoy: notification (progress, log)
         Envoy->>Router: ResponseBody chunk(s)
-        Router->>Router: accumulate until event boundary
-        Router->>Guardrails: POST /v1/checks
-        Guardrails-->>Router: pass
-        Router-->>Envoy: release event 1
-        Envoy-->>Client: SSE event 1
+        Router->>Router: hold
 
-        Backend-->>Envoy: SSE event 2
+        opt server-to-client request (elicitation, sampling)
+            Backend-->>Envoy: request
+            Envoy->>Router: ResponseBody chunk(s)
+            Router->>Guardrails: POST /v1/checks (held events + request)
+            Guardrails-->>Router: pass
+            Router-->>Envoy: release held events + request
+            Envoy-->>Client: SSE events
+        end
+
+        Backend-->>Envoy: tool result
         Envoy->>Router: ResponseBody chunk(s)
-        Router->>Router: accumulate until event boundary
-        Router->>Guardrails: POST /v1/checks
-        Guardrails-->>Router: blocked
-        Router-->>Envoy: error response
-        Envoy-->>Client: error (stream closed)
+        Router->>Guardrails: POST /v1/checks (held events, then result)
+        alt all pass
+            Router-->>Envoy: release held events + result
+            Envoy-->>Client: SSE events
+        else blocked
+            Router-->>Envoy: tool error, nothing else forwarded
+            Envoy-->>Client: tool error (stream closed)
+        end
 
     else JSON response
         Backend-->>Envoy: response body
@@ -294,7 +302,7 @@ sequenceDiagram
 | `status: "passed"` | Release original body to client |
 | `status: "modified"` | Forward modified content to client, log status at `Debug` level. Body logging is NeMo's responsibility |
 | `status: "blocked"` | Error response, discard buffer, close stream |
-| Exceeds `maxBodyBytes` | 413. `failMode` does not apply |
+| Exceeds `maxBodyBytes` | Tool error (`isError` result); the headers are already sent, so not a 413. `failMode` does not apply |
 | Non-2xx / timeout | Apply `failMode`: deny → error, allow → release |
 
 ### Translation Mapping (NeMo)
@@ -429,7 +437,7 @@ Span attributes on `mcp-router.tool-call`:
 
 ## Performance Impact
 
-Hot path — see `docs/design/performance.md`. Synchronous HTTP round-trip per check. 3s guardrails budget within 10s `message_timeout`. Response-side: SSE events are held until the result or a server-to-client request; JSON is held in full. Bodies exceeding `maxBodyBytes` → 413 regardless of `failMode`.
+Hot path — see `docs/design/performance.md`. Synchronous HTTP round-trip per check. 3s guardrails budget within 10s `message_timeout`. Response-side: SSE events are held until the result or a server-to-client request; JSON is held in full. Requests exceeding `maxBodyBytes` → 413, responses → tool error, regardless of `failMode`.
 
 ## Security Considerations
 

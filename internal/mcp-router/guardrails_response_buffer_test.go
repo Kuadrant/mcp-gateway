@@ -643,31 +643,56 @@ func TestGuardrailsResponseBuffer_SSE_LimitCountsDelimiter(t *testing.T) {
 	}
 }
 
-func TestGuardrailsResponseBuffer_SSE_BOMOnlyStrippedAtStreamStart(t *testing.T) {
-	// a BOM before a later line is not stripped by clients, so that line
-	// isn't data to them. Reading it as data would let a hidden duplicate
-	// "result" key swap what gets checked for what the client sees.
-	hidden := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}\n" +
-		"\xEF\xBB\xBFdata: ,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"safe\"}]}\n" +
-		"data: }\n\n"
+func TestGuardrailsResponseBuffer_SSE_AmbiguousEventsFailClosed(t *testing.T) {
+	// some clients split lines on a lone CR and some don't, and only one BOM
+	// at the start of the stream is ignored, so these can't be read the same
+	// way as every client: they fail closed rather than going out unchecked.
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}}"
+	bom := "\xEF\xBB\xBF"
 	for _, tc := range []struct {
-		name  string
-		input string
+		name   string
+		chunks []string
 	}{
-		{"first event", hidden},
-		{"after stream-leading BOM", "\xEF\xBB\xBF" + hidden},
-		{"after earlier event", ": ping\n\n" + hidden},
+		{"two BOMs", []string{bom + bom + result + "\n\n"}},
+		{"two BOMs split", []string{bom + "\xEF", "\xBB\xBF" + result + "\n\n"}},
+		{"BOM on a later line", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}\n" + bom + "data: ,\"x\":1}\n\n"}},
+		{"lone CR after a comment", []string{": ka\r" + result + "\n\n"}},
+		{"lone CR inside data", []string{"data: {\"jsonrpc\":\"2.0\",\r\"id\":1}\n\n"}},
+		{"lone CR in the flushed tail", []string{": ka\r" + result}},
+		{"after a held notification", []string{"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n", ": ka\r" + result + "\n\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
-				text, _, _, ok := extractToolResponseText(body)
-				if !ok || bytes.Contains(text, []byte("secret")) {
-					return []byte("blocked")
-				}
-				return nil
-			})
-			out := append(buf.Process(context.Background(), []byte(tc.input)), buf.Flush(context.Background())...)
-			require.True(t, strings.HasSuffix(string(out), "blocked"), "got %q", out)
+			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil }).
+				withMalformed([]byte("malformed"))
+			var out []byte
+			for _, c := range tc.chunks {
+				out = append(out, buf.Process(context.Background(), []byte(c))...)
+			}
+			out = append(out, buf.Flush(context.Background())...)
+			require.Equal(t, "malformed", string(out))
 		})
 	}
+
+	// CRLF line endings and a single stream-leading BOM are read the same by
+	// every client, so they go through as normal
+	for _, in := range []string{": ka\r\n\r\n" + result + "\r\n\r\n", bom + result + "\n\n"} {
+		buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil }).
+			withMalformed([]byte("malformed"))
+		out := append(buf.Process(context.Background(), []byte(in)), buf.Flush(context.Background())...)
+		require.NotContains(t, string(out), "malformed", "input %q", in)
+		require.Contains(t, string(out), "secret")
+	}
+}
+
+func TestGuardrailsResponseBuffer_SSE_OnlyCommentsForwardedUnchecked(t *testing.T) {
+	// events with fields but no data are held like notifications, only pure
+	// comment events go straight through
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
+	for _, held := range []string{"event: ping\n\n", "id: 5\n\n", "retry: 10\n\n", ": c\nevent: x\n\n"} {
+		buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil })
+		require.Empty(t, buf.Process(context.Background(), []byte(held)), "input %q", held)
+		require.Equal(t, held+result, string(buf.Process(context.Background(), []byte(result))))
+	}
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil })
+	require.Equal(t, ": a\n: b\r\n\n", string(buf.Process(context.Background(), []byte(": a\n: b\r\n\n"))))
 }
