@@ -21,7 +21,7 @@ spec:
         - name: nemo-guardrails
           # pinned: the gateway parses /v1/checks status values (passed/modified/blocked),
           # so a server update that renames them breaks every check. bump deliberately.
-          image: quay.io/trustyai/nemo-guardrails-server@sha256:bf08994e25d84f03b5182f5505cb8358e99e2d5a8879a64728322fd569b6c327
+          image: quay.io/opendatahub/odh-trustyai-nemo-guardrails-server@sha256:fe9ac35086e1e45320042e3c38f93a74cb0198a2d4f2f6a519ece0cc3926caa8
           ports:
             - containerPort: 8000
               protocol: TCP
