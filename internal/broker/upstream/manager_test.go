@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	mcpv1 "github.com/Kuadrant/mcp-gateway/api/v1"
 	"github.com/Kuadrant/mcp-gateway/internal/config"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2267,4 +2269,46 @@ func labelsMatch(attrs attribute.Set, want map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// a stateless upstream that goes down after connecting is only observed through
+// failed tools/list calls: Connect returns early on the live session and Ping
+// is a no-op for stateless upstreams. Failures that never reached the upstream
+// must still reach the failure threshold, as a failed ping does for a stateful
+// upstream. An upstream that answers with a JSON-RPC error is up and keeps its
+// tools (#1702).
+func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
+	rejected := &jsonrpc.Error{Code: -32005, Message: "rejected by transport"}
+	tests := []struct {
+		name      string
+		err       error
+		wantTools int
+	}{
+		{"EOF", fmt.Errorf(`calling "tools/list": sending "tools/list": %w: Post "http://mock/mcp": %w`, rejected, io.EOF), 0},
+		{"connection closed", fmt.Errorf(`%w: calling "tools/list": client is closing`, mcp.ErrConnectionClosed), 0},
+		{"deadline", fmt.Errorf(`calling "tools/list": %w`, context.DeadlineExceeded), 0},
+		{"JSON-RPC error from the upstream", fmt.Errorf(`calling "tools/list": %w`, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "database unavailable"}), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			ctx := context.Background()
+			mock := newMockMCP("test-server", "test_")
+			mock.sessionless = true
+			mock.tools = []mcp.Tool{validTool("tool1")}
+			gateway := newMockToolsAdderDeleter()
+			manager, err := NewUpstreamMCPManager(mock, gateway, newMockPromptsAdderDeleter(), logger, 0, InvalidToolPolicyFilterOut)
+			require.NoError(t, err)
+
+			manager.manage(ctx, eventTypeTimer)
+			require.Len(t, gateway.tools, 1)
+
+			mock.listToolsErr = tt.err
+			for range maxConsecutiveFailures + 2 {
+				manager.manage(ctx, eventTypeTimer)
+			}
+			assert.Len(t, gateway.tools, tt.wantTools)
+			assert.False(t, manager.status.Ready)
+		})
+	}
 }

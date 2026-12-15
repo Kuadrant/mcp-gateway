@@ -19,6 +19,7 @@ import (
 	"github.com/Kuadrant/mcp-gateway/internal/config"
 	mcpotel "github.com/Kuadrant/mcp-gateway/internal/otel"
 	"github.com/Kuadrant/mcp-gateway/internal/protocol"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -288,8 +289,8 @@ type MCPManager struct {
 	done            chan struct{} // closed when the event loop exits
 	status          ServerValidationStatus
 
-	// consecutiveFailures counts connect/ping failures since the last
-	// healthy pass. only touched from the event loop goroutine.
+	// consecutiveFailures counts connect, ping and transport-level list
+	// failures since the last healthy pass. only touched from the event loop goroutine.
 	consecutiveFailures int
 
 	// ttlPolling is set once the poll interval is derived from 2026 TTL hints,
@@ -587,7 +588,6 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.handleConnectionFailure(ctx, span, fmt.Errorf("upstream mcp failed to ping server %s : %w", man.mcp.ID(), err), numberOfTools, numberOfPrompts)
 		return
 	}
-	man.consecutiveFailures = 0
 	man.logger.Info("upstream negotiated", "name", man.mcp.GetName(), "upstream", man.mcp.ID(), "supported-versions", man.mcp.SupportedVersions())
 	if man.onConnect != nil {
 		versions := slices.Sorted(slices.Values(man.mcp.SupportedVersions()))
@@ -606,6 +606,7 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.status.Name = man.MCPName()
 		man.status.Ready = true
 		man.status.Message = "userSpecificList server healthy, tools fetched per-user"
+		man.consecutiveFailures = 0
 		man.resetBackoff()
 		return
 	}
@@ -622,6 +623,12 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.discoveryDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(serverAttr))
 		if err != nil {
 			toolErr = fmt.Errorf("upstream mcp failed to list tools server %s : %w", man.mcp.ID(), err)
+			if isTransportError(err) {
+				// Ping is a no-op for a stateless upstream, so a list that never
+				// reached it is the only sign that it is down (#1702)
+				man.handleConnectionFailure(ctx, span, toolErr, numberOfTools, numberOfPrompts)
+				return
+			}
 			man.recordBackendError(span, toolErr)
 			man.logger.ErrorContext(ctx, "failed to list tools", "upstream mcp server", man.mcp.ID(), "error", toolErr)
 		} else {
@@ -716,6 +723,9 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 			man.discoveryTotal.Add(ctx, 1, metric.WithAttributes(serverAttr, attribute.String("status", "success")))
 		}
 	}
+	// connected, and any tools/list got an answer (an error from the upstream
+	// still means it is up)
+	man.consecutiveFailures = 0
 
 	var promptErr error
 	var invalidPrompts []InvalidPromptInfo
@@ -1074,6 +1084,19 @@ func (man *MCPManager) StatefulOutputSchema(served string) (schema any, known bo
 	}
 	schema, known = man.statefulOutputSchemas[served]
 	return schema, known
+}
+
+// errRejected matches jsonrpc2.ErrRejected, which the sdk wraps around a
+// request that never got a response (EOF, connection reset, header timeout).
+// jsonrpc.Error compares by code.
+var errRejected = &jsonrpc.Error{Code: -32005}
+
+// isTransportError reports whether a request failed to reach the upstream, as
+// opposed to the upstream answering with a JSON-RPC error.
+func isTransportError(err error) bool {
+	return errors.Is(err, errRejected) ||
+		errors.Is(err, mcp.ErrConnectionClosed) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // getTools return the existing, and new tools. Must only be called from the Start() event loop.
