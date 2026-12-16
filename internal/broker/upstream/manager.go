@@ -724,9 +724,12 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 			man.discoveryTotal.Add(ctx, 1, metric.WithAttributes(serverAttr, attribute.String("status", "success")))
 		}
 	}
-	// connected, and any tools/list got an answer (an error from the upstream
-	// still means it is up)
-	man.consecutiveFailures = 0
+	// the tools/list above got an answer (an error from the upstream still
+	// means it is up). A pass that listed nothing only proves that through a
+	// real ping, which a stateless upstream does not have.
+	if man.shouldFetchTools(event) || !man.mcp.UsesStatelessProtocol() {
+		man.consecutiveFailures = 0
+	}
 
 	var promptErr error
 	var invalidPrompts []InvalidPromptInfo

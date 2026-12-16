@@ -2321,6 +2321,30 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 	}
 }
 
+// a pass driven by a prompt notification does not list tools, and the ping
+// of a stateless upstream checks nothing, so it must not clear the failures
+// counted by unanswered tools/list calls.
+func TestMCPManager_manage_StatelessPromptPassKeepsListFailures(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	ctx := context.Background()
+	mock := newMockMCP("test-server", "test_")
+	mock.sessionless = true
+	mock.tools = []mcp.Tool{validTool("tool1")}
+	gateway := newMockToolsAdderDeleter()
+	manager, err := NewUpstreamMCPManager(mock, gateway, newMockPromptsAdderDeleter(), logger, 0, InvalidToolPolicyFilterOut)
+	require.NoError(t, err)
+
+	manager.manage(ctx, eventTypeTimer)
+	require.Len(t, gateway.tools, 1)
+
+	mock.listToolsErr = fmt.Errorf(`calling "tools/list": %w`, &jsonrpc.Error{Code: -32005, Message: "rejected by transport"})
+	for range maxConsecutiveFailures {
+		manager.manage(ctx, eventTypeTimer)
+		manager.manage(ctx, eventTypePromptNotification)
+	}
+	assert.Empty(t, gateway.tools)
+}
+
 // the same, end to end: a real stateless upstream whose tools/list calls fail
 // at the HTTP layer after the manager has listed its tools once (#1702).
 func TestMCPManager_manage_StatelessListToolsFailuresOverHTTP(t *testing.T) {
