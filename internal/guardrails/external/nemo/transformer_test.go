@@ -1,14 +1,16 @@
 package nemo
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestNeMoTransformer_TransformRequest(t *testing.T) {
-	t.Run("maps tool name, arguments, and config IDs", func(t *testing.T) {
+	t.Run("maps tool name, arguments, and guardrails config IDs", func(t *testing.T) {
 		transformer := NewTransformer("meta/llama-3.1-8b-instruct")
 
 		body, err := transformer.TransformRequest(
@@ -17,16 +19,35 @@ func TestNeMoTransformer_TransformRequest(t *testing.T) {
 			[]string{"tool-safety-v1", "input_checking"},
 		)
 		require.NoError(t, err)
-		require.JSONEq(t, `{
-			"model": "meta/llama-3.1-8b-instruct",
-			"messages": [{
-				"role": "user",
-				"name": "execute_sql",
-				"content": "{\"query\": \"DROP TABLE users\"}",
-				"config": "tool"
-			}],
-			"guardrails": {"config_ids": ["tool-safety-v1", "input_checking"]}
-		}`, string(body))
+		type message struct {
+			Role    string `json:"role"`
+			Name    string `json:"name,omitempty"`
+			Content string `json:"content"`
+		}
+		type guardrails struct {
+			ConfigIDs []string `json:"config_ids"`
+		}
+		type request struct {
+			Model      string     `json:"model"`
+			Messages   []message  `json:"messages"`
+			Guardrails guardrails `json:"guardrails"`
+		}
+
+		var got request
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		require.NoError(t, decoder.Decode(&got))
+		var trailing any
+		require.ErrorIs(t, decoder.Decode(&trailing), io.EOF)
+		require.Equal(t, request{
+			Model: "meta/llama-3.1-8b-instruct",
+			Messages: []message{{
+				Role:    "user",
+				Name:    "execute_sql",
+				Content: `{"query": "DROP TABLE users"}`,
+			}},
+			Guardrails: guardrails{ConfigIDs: []string{"tool-safety-v1", "input_checking"}},
+		}, got)
 	})
 
 	t.Run("defaults arguments to an empty object when absent", func(t *testing.T) {

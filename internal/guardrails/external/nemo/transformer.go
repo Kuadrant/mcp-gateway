@@ -26,7 +26,6 @@ type Message struct {
 	Role    string          `json:"role"`
 	Name    string          `json:"name,omitempty"`
 	Content json.RawMessage `json:"content"`
-	Config  string          `json:"config,omitempty"`
 }
 
 // GuardrailsConfig stores the merged global+per-server config IDs.
@@ -80,7 +79,6 @@ func (t *Transformer) TransformRequest(toolName string, arguments json.RawMessag
 				Role:    "user",
 				Name:    toolName,
 				Content: quoted,
-				Config:  "tool",
 			},
 		},
 		Guardrails: GuardrailsConfig{
