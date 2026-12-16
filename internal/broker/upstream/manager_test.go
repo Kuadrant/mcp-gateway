@@ -2294,6 +2294,7 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 		{"deadline", fmt.Errorf(`calling "tools/list": %w`, context.DeadlineExceeded), 0},
 		{"unreadable body", errors.New(`calling "tools/list": failed to read body: unexpected EOF`), 0},
 		{"JSON-RPC error from the upstream", fmt.Errorf(`calling "tools/list": %w`, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "database unavailable"}), 1},
+		{"page limit", fmt.Errorf(`%w: tools/list from upstream "test-server" exceeded %d pages`, ErrPageLimitExceeded, MaxListPages), 1},
 		// the sdk wraps the upstream's error in ErrRejected too when the status is not 2xx
 		{"JSON-RPC error with a 400", fmt.Errorf(`calling "tools/list": %w: %w: Bad Request`, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad cursor"}, rejected), 1},
 	}

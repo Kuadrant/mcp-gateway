@@ -1098,9 +1098,13 @@ var sdkErrorCodes = []int64{-32003, -32004, -32005}
 // upstreamAnswered reports whether err carries a JSON-RPC error the upstream
 // sent back. Such an upstream is up, even when the sdk also wraps the error
 // in ErrRejected for a non-2xx status; it wraps the upstream's error first, so
-// errors.As finds it. Anything else (connection errors, a truncated or
-// undecodable body, a deadline) means the request got no answer.
+// errors.As finds it. Hitting MaxListPages means every page was answered.
+// Anything else (connection errors, a truncated or undecodable body, a
+// deadline) means the request got no answer.
 func upstreamAnswered(err error) bool {
+	if errors.Is(err, ErrPageLimitExceeded) {
+		return true
+	}
 	var rpcErr *jsonrpc.Error
 	return errors.As(err, &rpcErr) && !slices.Contains(sdkErrorCodes, rpcErr.Code)
 }
