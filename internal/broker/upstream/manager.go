@@ -290,7 +290,8 @@ type MCPManager struct {
 	status          ServerValidationStatus
 
 	// consecutiveFailures counts connect and ping failures, and tools/list
-	// calls that got no answer, since the last healthy pass. only touched from the event loop goroutine.
+	// calls that got no answer, since the last healthy pass. only touched
+	// from the event loop goroutine.
 	consecutiveFailures int
 
 	// ttlPolling is set once the poll interval is derived from 2026 TTL hints,
