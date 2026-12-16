@@ -289,8 +289,8 @@ type MCPManager struct {
 	done            chan struct{} // closed when the event loop exits
 	status          ServerValidationStatus
 
-	// consecutiveFailures counts connect, ping and transport-level list
-	// failures since the last healthy pass. only touched from the event loop goroutine.
+	// consecutiveFailures counts connect and ping failures, and tools/list
+	// calls that got no answer, since the last healthy pass. only touched from the event loop goroutine.
 	consecutiveFailures int
 
 	// ttlPolling is set once the poll interval is derived from 2026 TTL hints,
@@ -623,9 +623,9 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.discoveryDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(serverAttr))
 		if err != nil {
 			toolErr = fmt.Errorf("upstream mcp failed to list tools server %s : %w", man.mcp.ID(), err)
-			if isTransportError(err) {
-				// Ping is a no-op for a stateless upstream, so a list that never
-				// reached it is the only sign that it is down (#1702)
+			if !upstreamAnswered(err) {
+				// Ping is a no-op for a stateless upstream, so a list that got no
+				// answer is the only sign that it is down (#1702)
 				man.handleConnectionFailure(ctx, span, toolErr, numberOfTools, numberOfPrompts)
 				return
 			}
@@ -1086,17 +1086,19 @@ func (man *MCPManager) StatefulOutputSchema(served string) (schema any, known bo
 	return schema, known
 }
 
-// errRejected matches jsonrpc2.ErrRejected, which the sdk wraps around a
-// request that never got a response (EOF, connection reset, header timeout).
-// jsonrpc.Error compares by code.
-var errRejected = &jsonrpc.Error{Code: -32005}
+// JSON-RPC codes the sdk uses for its own failures, not for an upstream's
+// answer: client closing, server closing, and ErrRejected, which it wraps
+// around a request that got no response (EOF, reset, 5xx, header timeout).
+var sdkErrorCodes = []int64{-32003, -32004, -32005}
 
-// isTransportError reports whether a request failed to reach the upstream, as
-// opposed to the upstream answering with a JSON-RPC error.
-func isTransportError(err error) bool {
-	return errors.Is(err, errRejected) ||
-		errors.Is(err, mcp.ErrConnectionClosed) ||
-		errors.Is(err, context.DeadlineExceeded)
+// upstreamAnswered reports whether err carries a JSON-RPC error the upstream
+// sent back. Such an upstream is up, even when the sdk also wraps the error
+// in ErrRejected for a non-2xx status; it wraps the upstream's error first, so
+// errors.As finds it. Anything else (connection errors, a truncated or
+// undecodable body, a deadline) means the request got no answer.
+func upstreamAnswered(err error) bool {
+	var rpcErr *jsonrpc.Error
+	return errors.As(err, &rpcErr) && !slices.Contains(sdkErrorCodes, rpcErr.Code)
 }
 
 // getTools return the existing, and new tools. Must only be called from the Start() event loop.

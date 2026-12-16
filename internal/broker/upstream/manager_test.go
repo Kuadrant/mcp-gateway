@@ -1,10 +1,15 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -2287,7 +2292,10 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 		{"EOF", fmt.Errorf(`calling "tools/list": sending "tools/list": %w: Post "http://mock/mcp": %w`, rejected, io.EOF), 0},
 		{"connection closed", fmt.Errorf(`%w: calling "tools/list": client is closing`, mcp.ErrConnectionClosed), 0},
 		{"deadline", fmt.Errorf(`calling "tools/list": %w`, context.DeadlineExceeded), 0},
+		{"unreadable body", errors.New(`calling "tools/list": failed to read body: unexpected EOF`), 0},
 		{"JSON-RPC error from the upstream", fmt.Errorf(`calling "tools/list": %w`, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "database unavailable"}), 1},
+		// the sdk wraps the upstream's error in ErrRejected too when the status is not 2xx
+		{"JSON-RPC error with a 400", fmt.Errorf(`calling "tools/list": %w: %w: Bad Request`, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad cursor"}, rejected), 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2309,6 +2317,92 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 			}
 			assert.Len(t, gateway.tools, tt.wantTools)
 			assert.False(t, manager.status.Ready)
+		})
+	}
+}
+
+// the same, end to end: a real stateless upstream whose tools/list calls fail
+// at the HTTP layer after the manager has listed its tools once (#1702).
+func TestMCPManager_manage_StatelessListToolsFailuresOverHTTP(t *testing.T) {
+	// a 2025 upstream does not answer the 2026 listen probe; don't wait 5s on
+	// every reconnect for it
+	oldListen := defaultListenHeaderTimeout
+	defaultListenHeaderTimeout = 100 * time.Millisecond
+	defer func() { defaultListenHeaderTimeout = oldListen }()
+
+	tests := []struct {
+		name      string
+		fail      func(w http.ResponseWriter)
+		wantTools int
+	}{
+		{"connection dropped", func(w http.ResponseWriter) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}, 0},
+		{"truncated body", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":`))
+		}, 0},
+		{"JSON-RPC error with a 400", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad cursor"}}`))
+		}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := mcp.NewServer(&mcp.Implementation{Name: "stateless", Version: "0.0.1"}, nil)
+			srv.AddTool(&mcp.Tool{Name: "t1", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{}, nil
+				})
+			upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
+				&mcp.StreamableHTTPOptions{Stateless: true}))
+			t.Cleanup(upstream.Close)
+			var failing atomic.Bool
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if failing.Load() && bytes.Contains(body, []byte(`"tools/list"`)) {
+					tt.fail(w)
+					return
+				}
+				req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream.URL+r.URL.Path, bytes.NewReader(body)) //nolint:gosec // proxies to the local httptest upstream
+				req.Header = r.Header.Clone()
+				resp, err := http.DefaultClient.Do(req) //nolint:gosec // proxies to the local httptest upstream
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				for k, vs := range resp.Header {
+					w.Header()[k] = vs
+				}
+				w.WriteHeader(resp.StatusCode)
+				_, _ = io.Copy(w, resp.Body)
+			}))
+			t.Cleanup(proxy.Close)
+
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			up := NewUpstreamMCP(&config.MCPServer{Name: "stateless", URL: proxy.URL, Prefix: "test_"}, "", logger)
+			t.Cleanup(func() { _ = up.Disconnect() })
+			gateway := newMockToolsAdderDeleter()
+			manager, err := NewUpstreamMCPManager(up, gateway, newMockPromptsAdderDeleter(), logger, 0, InvalidToolPolicyFilterOut)
+			require.NoError(t, err)
+
+			manager.manage(ctx, eventTypeTimer)
+			require.Len(t, gateway.tools, 1)
+
+			failing.Store(true)
+			for range maxConsecutiveFailures + 2 {
+				manager.manage(ctx, eventTypeTimer)
+			}
+			assert.Len(t, gateway.tools, tt.wantTools)
 		})
 	}
 }
