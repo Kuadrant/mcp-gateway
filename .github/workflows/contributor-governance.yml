@@ -8,5 +8,5 @@ on:
 
 jobs:
   governance:
-    uses: Kuadrant/.github/.github/workflows/contributor-governance.yml@fe3127a3273208cfac7459206bd2581936b53894 # ratchet:Kuadrant/.github/.github/workflows/contributor-governance.yml@main
+    uses: Kuadrant/.github/.github/workflows/contributor-governance.yml@893a1430fc22e6128f590551a680472da780cc9e # ratchet:Kuadrant/.github/.github/workflows/contributor-governance.yml@main
     secrets: inherit
