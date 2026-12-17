@@ -2082,6 +2082,11 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 				{result, ""},
 			},
 		},
+		{
+			name:    "form feed before a result fails closed",
+			checker: allowAll,
+			chunks:  []chunk{{strings.Replace(result, "\ndata:", "\n\fdata:", 1), "FAILED"}},
+		},
 	} {
 		for _, proto := range []struct {
 			name    string

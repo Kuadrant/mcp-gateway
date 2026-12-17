@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxLoggedIDLen caps upstream-controlled ids in debug logs.
@@ -386,8 +388,8 @@ const (
 
 // classifyEvent reports what kind of message event is, and for the tool
 // result its id. Only an event made of comment lines is forwarded without a
-// check. A lone CR, a BOM at the start of a line, or a line starting with a
-// space or tab is read differently by different clients (some split lines on
+// check. A lone CR, a BOM at the start of a line, or a line starting with
+// whitespace is read differently by different clients (some split lines on
 // a lone CR, some don't; clients match field names exactly, but rewriters
 // further down re-emit trimmed lines), so there's no single reading to check
 // and the event fails closed. Even a missing or
@@ -400,8 +402,8 @@ func classifyEvent(event []byte) (eventKind, any) {
 		line, after, _ := bytes.Cut(rest, []byte("\n"))
 		rest = after
 		line = bytes.TrimSuffix(line, []byte("\r"))
-		if bytes.IndexByte(line, '\r') >= 0 || bytes.HasPrefix(line, utf8BOM) ||
-			(len(line) > 0 && (line[0] == ' ' || line[0] == '\t')) {
+		if r, _ := utf8.DecodeRune(line); unicode.IsSpace(r) || // what bytes.TrimSpace removes
+			bytes.IndexByte(line, '\r') >= 0 || bytes.HasPrefix(line, utf8BOM) {
 			return eventMalformed, nil
 		}
 		if len(line) > 0 && line[0] != ':' {
