@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -565,6 +566,36 @@ func (r *Router202511) routeBrokerPassthrough(ctx context.Context, mcpReq *MCPRe
 	}
 }
 
+// RouteHairpinDelete retargets the DELETE the router sends to close a backend
+// session it opened through the hairpin. The DELETE has no body, so it never
+// reaches RouteRequest; without this it falls through to the broker, which
+// answers 200 while the upstream session stays open. It returns nil when the
+// request is not a hairpin DELETE (the normal header handling applies) and
+// mirrors the initialize hairpin: the per-request backend-init token is
+// validated and :authority is taken from mcp-init-host.
+func (r *Router202511) RouteHairpinDelete(ctx context.Context, req *Request) *Decision {
+	if req.Method != http.MethodDelete {
+		return nil
+	}
+	target := req.RawHeaders["mcp-init-host"]
+	if target == "" {
+		return nil
+	}
+	if r.JWTManager == nil {
+		r.Logger.ErrorContext(ctx, "jwt manager not configured; rejecting session-close hairpin")
+		return &Decision{Error: &Error{StatusCode: 500, Message: "internal error"}}
+	}
+	if err := r.JWTManager.ValidateBackendInitToken(req.RawHeaders[RoutingKey], target); err != nil {
+		r.Logger.WarnContext(ctx, "rejecting session-close hairpin: invalid backend-init token", "error", err, "target", target)
+		return &Decision{Error: &Error{StatusCode: 400, Message: "bad request"}}
+	}
+	r.Logger.DebugContext(ctx, "routing session-close hairpin to backend", "target", target, "session", internaljwt.LogSafeSessionID(req.SessionID))
+	return &Decision{
+		Authority:    target,
+		UnsetHeaders: append([]string{"mcp-init-host", RoutingKey}, InternalOnlyHeaders...),
+	}
+}
+
 func (r *Router202511) validateSession(sessionID string) *RouterError {
 	if sessionID == "" {
 		return NewRouterError(400, fmt.Errorf("no session ID found"))
@@ -645,15 +676,20 @@ func (r *Router202511) initializeMCPServerSession(ctx context.Context, mcpReq *M
 			mcpReq.ClientElicitation = clientElicitation
 		}
 
-		initToken, err := r.JWTManager.GenerateBackendInitToken(mcpServerConfig.Hostname)
-		if err != nil {
-			r.Logger.ErrorContext(ctx, "failed to generate backend-init token", "error", err)
-			mcpotel.SpanError(initSpan, err, "failed to generate backend-init token")
-			return "", NewRouterErrorf(500, "failed to generate backend-init token: %w", err)
+		// the backend-init token is minted per hairpin request: it expires within
+		// seconds, and the close DELETE sent when the session ends must carry a
+		// fresh one rather than the token from initialize
+		backendHost := mcpServerConfig.Hostname
+		mintHeaders := func() (map[string]string, error) {
+			token, tokenErr := r.JWTManager.GenerateBackendInitToken(backendHost)
+			if tokenErr != nil {
+				r.Logger.ErrorContext(ctx, "failed to generate backend-init token", "error", tokenErr)
+				return nil, tokenErr
+			}
+			return map[string]string{RoutingKey: token}, nil
 		}
-		passThroughHeaders[RoutingKey] = initToken
-		passThroughHeaders["mcp-init-host"] = mcpServerConfig.Hostname
-		clientHandle, err := r.InitForClient(ctx, routingCfg.MCPGatewayInternalHostname, mcpServerConfig, passThroughHeaders, mcpReq.ClientElicitation, r.HairpinClientPool)
+		passThroughHeaders["mcp-init-host"] = backendHost
+		clientHandle, err := r.InitForClient(ctx, routingCfg.MCPGatewayInternalHostname, mcpServerConfig, passThroughHeaders, mcpReq.ClientElicitation, r.HairpinClientPool, mintHeaders)
 		if err != nil {
 			r.Logger.ErrorContext(ctx, "failed to get remote session ", "error", err)
 			mcpotel.SpanError(initSpan, err, "failed to initialize backend session")

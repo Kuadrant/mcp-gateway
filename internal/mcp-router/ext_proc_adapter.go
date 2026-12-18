@@ -289,6 +289,37 @@ func (s *ExtProcServer) Process(stream extProcV3.ExternalProcessor_ProcessServer
 				continue
 			}
 
+			// the DELETE closing a backend session opened through the hairpin has no
+			// body phase, so route it from its headers
+			if hr, ok := s.Router.(routing.HairpinDeleteRouter); ok && method == http.MethodDelete {
+				if d := hr.RouteHairpinDelete(ctx, &routing.Request{
+					Method:     method,
+					SessionID:  getSingleValueHeader(localRequestHeaders.Headers, routing.SessionHeader),
+					Path:       requestPath,
+					RequestID:  requestID,
+					RawHeaders: headerMapToMap(localRequestHeaders.Headers),
+				}); d != nil {
+					var resp []*extProcV3.ProcessingResponse
+					if d.Error != nil {
+						resp = decisionToResponse(d)
+					} else {
+						resp = responseBuilder.WithRequestHeadersResponse(decisionHeaders(d), d.UnsetHeaders...).Build()
+					}
+					for _, response := range resp {
+						if err := stream.Send(response); err != nil {
+							s.Logger.ErrorContext(ctx, "error sending response", "error", err)
+							recordError(span, err, 500)
+							return err
+						}
+					}
+					if d.Error != nil {
+						// an immediate response ends the stream
+						return nil
+					}
+					continue
+				}
+			}
+
 			responses, _ := s.HandleRequestHeaders(ctx, r.RequestHeaders)
 			s.Logger.DebugContext(ctx, "[ext_proc ] Process: ProcessingRequest_RequestHeaders", "request id:", requestID, "path", requestPath, "method", method)
 			for _, response := range responses {

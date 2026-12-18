@@ -8,8 +8,17 @@ type Router interface {
 	RouteRequest(ctx context.Context, req *Request) *Decision
 }
 
+// HairpinDeleteRouter is implemented by routers that open backend sessions
+// through the hairpin. The DELETE that closes such a session has no body, so
+// it is routed from its headers alone. A nil Decision means the request is not
+// a hairpin DELETE.
+type HairpinDeleteRouter interface {
+	RouteHairpinDelete(ctx context.Context, req *Request) *Decision
+}
+
 // Request is a transport-agnostic representation of an incoming request.
 type Request struct {
+	Method          string // :method (HTTP verb)
 	MCPMethod       string // Mcp-Method header (2026-07-28) or parsed from body (2025-11-25)
 	MCPName         string // Mcp-Name header (2026-07-28) or parsed from body (2025-11-25)
 	ProtocolVersion string // MCP-Protocol-Version header
