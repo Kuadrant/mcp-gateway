@@ -67,6 +67,28 @@ model: meta/llama-3.1-8b-instruct
 		require.Error(t, err)
 	})
 
+	t.Run("opaque url does not leak credentials in error", func(t *testing.T) {
+		_, err := EnsureNeMoConfigData(SecretTypeNeMo, map[string][]byte{
+			configDataKey: []byte(`
+url: "https:user:secret@example.com"
+model: meta/llama-3.1-8b-instruct
+`),
+		})
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret")
+	})
+
+	t.Run("parse failure does not leak credentials in error", func(t *testing.T) {
+		_, err := EnsureNeMoConfigData(SecretTypeNeMo, map[string][]byte{
+			configDataKey: []byte(`
+url: "https://user:secret@[::1"
+model: meta/llama-3.1-8b-instruct
+`),
+		})
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret")
+	})
+
 	t.Run("errors when url scheme is not http or https", func(t *testing.T) {
 		_, err := EnsureNeMoConfigData(SecretTypeNeMo, map[string][]byte{
 			configDataKey: []byte(`
