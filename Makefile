@@ -890,6 +890,30 @@ keycloak-status: ## Show Keycloak URLs, credentials, and OIDC endpoints
 kuadrant-install: ## Install Kuadrant operator for API gateway policies
 	@"$(MAKE)" -s -f build/kuadrant.mk kuadrant-install-impl
 
+.PHONY: kuadrant-install-local
+kuadrant-install-local: load-image kuadrant-install ## Install Kuadrant and have it deploy the locally built MCP Gateway images
+	kubectl set env deployment/kuadrant-operator-controller-manager -n $(KUADRANT_NAMESPACE) \
+		RELATED_IMAGE_MCP_GATEWAY=$(IMAGE_TAG_BASE):$(IMAGE_TAG) \
+		RELATED_IMAGE_MCP_GATEWAY_BROKER=$(GATEWAY_IMG)
+	kubectl rollout status deployment/kuadrant-operator-controller-manager -n $(KUADRANT_NAMESPACE) --timeout=$(WAIT_TIME)
+# the operator creates its controller asynchronously, and kubectl wait fails on a missing resource
+	@for i in $$(seq 1 30); do kubectl get deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE) >/dev/null 2>&1 && break; sleep 5; done
+	kubectl get deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE)
+	kubectl wait deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE) --timeout=$(WAIT_TIME) \
+		--for=jsonpath='{.spec.template.spec.containers[0].image}'=$(IMAGE_TAG_BASE):$(IMAGE_TAG)
+# the tag does not change between builds, so restart to pick up a new one
+	kubectl rollout restart deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE)
+	kubectl rollout status deployment/mcp-gateway-controller -n $(KUADRANT_NAMESPACE) --timeout=$(WAIT_TIME)
+# last, so a failure above keeps the local controller running
+# skipped when both use the same namespace, since that controller is the operator's own
+	if [ "$(MCP_GATEWAY_NAMESPACE)" != "$(KUADRANT_NAMESPACE)" ]; then \
+		if kubectl get deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) >/dev/null 2>&1; then \
+			kubectl scale deployment/mcp-gateway-controller -n $(MCP_GATEWAY_NAMESPACE) --replicas=0; \
+		fi; \
+	else \
+		echo "skipping scale-down: the gateway and Kuadrant share namespace $(KUADRANT_NAMESPACE)"; \
+	fi
+
 .PHONY: kuadrant-status
 kuadrant-status: ## Show Kuadrant operator status and available CRDs
 	@"$(MAKE)" -s -f build/kuadrant.mk kuadrant-status-impl

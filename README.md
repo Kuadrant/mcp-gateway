@@ -97,6 +97,8 @@ This will:
 - Apply additional OAuth configurations
 - Deploy several test MCP servers including OIDC-enabled MCP server
 
+The setup also has the Kuadrant operator run the MCP Gateway controller in `kuadrant-system` with your locally built images, and scales the one in `mcp-system` to zero. After rebuilding images, run `make kuadrant-install-local` to reload the operator's controller. Running `make deploy-local`, `deploy` or `deploy-controller` brings the `mcp-system` controller back.
+
 The mcp-broker now serves OAuth discovery information at `/.well-known/oauth-protected-resource`.
 
 Finally, open MCP Inspector at http://localhost:6274/?transport=streamable-http&serverUrl=http://mcp.127-0-0-1.sslip.io:8001/mcp

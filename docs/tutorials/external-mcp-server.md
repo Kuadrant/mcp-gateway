@@ -27,6 +27,8 @@ make local-env-setup
 make auth-example-setup
 ```
 
+> **Note:** `make auth-example-setup` moves the MCP Gateway controller under the Kuadrant operator, as described in [Example OAuth setup](../../README.md#example-oauth-setup-keycloak-as-an-acl-server).
+
 ---
 
 ## Step 2: Register the External MCP Server

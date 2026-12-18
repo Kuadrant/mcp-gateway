@@ -315,6 +315,7 @@ pflag
 pkill
 planetscale
 pmezard
+podmonitors
 portforward
 printcolumn
 procv
@@ -361,6 +362,7 @@ Serverconfig
 serviceaccounts
 serviceentry
 servicemeshoperator
+servicemonitors
 sess
 sessionid
 sessionless
