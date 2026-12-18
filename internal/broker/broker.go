@@ -381,22 +381,17 @@ func NewBroker(logger *slog.Logger, opts ...Option) MCPBroker {
 	return mcpBkr
 }
 
-// onGatewaySessionEnd releases all per-session state once the SDK session
-// terminates: scope entries, pooled upstream client sessions and cached
-// backend session IDs.
+// onGatewaySessionEnd releases this pod's per-session state once the SDK
+// session closes: scope entries and pooled upstream client sessions. it runs
+// on idle eviction too, which does not end the gateway session (2025-11-25
+// tools/call bypasses the broker), so the shared session cache the router
+// owns is left alone. explicit DELETE terminates it in serveDELETE.
 func (m *mcpBrokerImpl) onGatewaySessionEnd(sessionID string) {
 	m.logger.Debug("gateway client session unregistered", "gatewaySessionID", internaljwt.LogSafeSessionID(sessionID))
 	if m.scopeStore != nil {
 		m.scopeStore.deleteScope(sessionID)
 	}
 	m.evictUserSessions(sessionID)
-	if m.sessionTerminator != nil {
-		// the wired terminator (JWTManager.Terminate) bounds its own cache
-		// deletion, so no watchdog is needed here
-		if _, err := m.sessionTerminator(sessionID); err != nil {
-			m.logger.Error("session termination failed", "sessionID", internaljwt.LogSafeSessionID(sessionID), "error", err)
-		}
-	}
 }
 
 // tracingMiddleware wraps each request in a span (replaces the old
