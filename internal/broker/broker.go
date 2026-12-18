@@ -69,9 +69,10 @@ type MCPBroker interface {
 
 	// IsReady reports whether the broker can serve traffic.
 	// Disabled servers are ignored.
-	// Returns true when no enabled upstream servers are configured (empty tool list is valid),
-	// or when at least one enabled upstream is healthy.
-	// Returns false when enabled servers are configured but none are currently ready.
+	// Returns false only during startup, until every enabled upstream has
+	// finished its first connection attempt (successful or not). After that it
+	// always returns true: backend reachability does not affect readiness, an
+	// unreachable upstream just contributes no tools.
 	IsReady() bool
 
 	// HandleStatusRequest handles HTTP status endpoint requests
@@ -105,6 +106,9 @@ type mcpBrokerImpl struct {
 	mcpServers map[config.UpstreamMCPID]upstream.ActiveMCPServer
 	// protects mcpServers
 	mcpLock sync.RWMutex
+	// warmedUp latches once IsReady first reports true, so later backend
+	// outages and newly added servers never take the broker out of service.
+	warmedUp atomic.Bool
 	// reloadMu serialises OnConfigChange end to end: config.Notify runs each
 	// observer in its own goroutine and Stop deliberately runs outside
 	// mcpLock, so overlapping reloads could interleave. lock order is
@@ -1060,24 +1064,31 @@ func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstre
 	return out, nil
 }
 
-// IsReady reports whether the broker can serve traffic. Disabled servers are
-// ignored, so having only disabled servers is treated like having none.
+// IsReady reports whether the broker can serve traffic. It gates only the
+// startup warm-up: the broker becomes ready once every enabled upstream has
+// finished its first connection attempt, whether that attempt succeeded or
+// failed. Disabled servers are ignored. Once ready, the broker stays ready:
+// an unreachable upstream only removes its own tools, and must not take the
+// whole gateway out of service.
 // Accesses m.mcpServers directly (lock already not held here) rather than
 // calling RegisteredMCPServers to avoid nested RLock under a pending writer.
 func (m *mcpBrokerImpl) IsReady() bool {
+	if m.warmedUp.Load() {
+		return true
+	}
 	m.mcpLock.RLock()
 	defer m.mcpLock.RUnlock()
-	anyEnabled := false
 	for _, mgr := range m.mcpServers {
 		if !mgr.IsEnabled() {
 			continue
 		}
-		if mgr.GetStatus().Ready {
-			return true
+		// a zero LastValidated means the first attempt is still in flight
+		if mgr.GetStatus().LastValidated.IsZero() {
+			return false
 		}
-		anyEnabled = true
 	}
-	return !anyEnabled
+	m.warmedUp.Store(true)
+	return true
 }
 
 // serverProtocolVersions returns the protocol versions the given upstream

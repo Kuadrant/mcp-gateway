@@ -448,79 +448,101 @@ func TestToolHints(t *testing.T) {
 }
 
 func TestIsReady(t *testing.T) {
+	attempted := time.Now()
+	add := func(t *testing.T, b *mcpBrokerImpl, name string, state mcpv1.ServerState, status upstream.ServerValidationStatus) {
+		t.Helper()
+		mgr := createTestManagerFromConfig(t, config.MCPServer{Name: name, State: string(state)})
+		status.Name = name
+		mgr.SetStatusForTesting(status)
+		b.mcpServers[config.UpstreamMCPID(name)] = upstream.NewActiveForTesting(mgr)
+	}
+
 	tests := []struct {
 		name     string
-		setup    func(b *mcpBrokerImpl)
+		setup    func(t *testing.T, b *mcpBrokerImpl)
 		expected bool
 	}{
 		{
 			name:     "no servers configured",
-			setup:    func(_ *mcpBrokerImpl) {},
+			setup:    func(_ *testing.T, _ *mcpBrokerImpl) {},
 			expected: true,
 		},
 		{
-			name: "servers configured, none healthy",
-			setup: func(b *mcpBrokerImpl) {
-				mgr := createTestManager(t, "s1", "", nil)
-				mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false})
-				b.mcpServers["s1"] = upstream.NewActiveForTesting(mgr)
+			name: "first attempt still in flight",
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{})
 			},
 			expected: false,
 		},
 		{
-			name: "one unhealthy one healthy",
-			setup: func(b *mcpBrokerImpl) {
-				m1 := createTestManager(t, "s1", "", nil)
-				m1.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false})
-				b.mcpServers["s1"] = upstream.NewActiveForTesting(m1)
-				m2 := createTestManager(t, "s2", "", nil)
-				m2.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s2", Ready: true})
-				b.mcpServers["s2"] = upstream.NewActiveForTesting(m2)
+			name: "one attempted, one still in flight",
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: true, LastValidated: attempted})
+				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{})
+			},
+			expected: false,
+		},
+		{
+			name: "all attempted, none reachable",
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
+				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
 			},
 			expected: true,
 		},
 		{
-			name: "all servers healthy",
-			setup: func(b *mcpBrokerImpl) {
-				mgr := createTestManager(t, "s1", "", nil)
-				mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: true})
-				b.mcpServers["s1"] = upstream.NewActiveForTesting(mgr)
+			name: "all attempted, all healthy",
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: true, LastValidated: attempted})
 			},
 			expected: true,
 		},
 		{
 			name: "all servers disabled",
-			setup: func(b *mcpBrokerImpl) {
-				m1 := createTestManagerFromConfig(t, config.MCPServer{Name: "s1", State: string(mcpv1.ServerStateDisabled)})
-				m1.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false})
-				b.mcpServers["s1"] = upstream.NewActiveForTesting(m1)
-				m2 := createTestManagerFromConfig(t, config.MCPServer{Name: "s2", State: string(mcpv1.ServerStateDisabled)})
-				m2.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s2", Ready: false})
-				b.mcpServers["s2"] = upstream.NewActiveForTesting(m2)
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
+				add(t, b, "s2", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
 			},
 			expected: true,
 		},
 		{
-			name: "one disabled, one enabled but not ready",
-			setup: func(b *mcpBrokerImpl) {
-				m1 := createTestManagerFromConfig(t, config.MCPServer{Name: "s1", State: string(mcpv1.ServerStateDisabled)})
-				m1.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false})
-				b.mcpServers["s1"] = upstream.NewActiveForTesting(m1)
-				m2 := createTestManagerFromConfig(t, config.MCPServer{Name: "s2", State: string(mcpv1.ServerStateEnabled)})
-				m2.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s2", Ready: false})
-				b.mcpServers["s2"] = upstream.NewActiveForTesting(m2)
+			name: "disabled server in flight is not waited for",
+			setup: func(t *testing.T, b *mcpBrokerImpl) {
+				add(t, b, "s1", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
+				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
 			},
-			expected: false,
+			expected: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := NewBroker(logger).(*mcpBrokerImpl)
-			tt.setup(b)
+			tt.setup(t, b)
 			require.Equal(t, tt.expected, b.IsReady())
 		})
 	}
+}
+
+// TestIsReadyStaysReady verifies readiness latches after warm-up: neither a
+// backend going down nor a newly added server takes the broker out of service.
+func TestIsReadyStaysReady(t *testing.T) {
+	b := NewBroker(logger).(*mcpBrokerImpl)
+	mgr := createTestManagerFromConfig(t, config.MCPServer{Name: "s1", State: string(mcpv1.ServerStateEnabled)})
+	b.mcpServers["s1"] = upstream.NewActiveForTesting(mgr)
+	require.False(t, b.IsReady(), "not ready before the first attempt")
+
+	mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: true, LastValidated: time.Now()})
+	require.True(t, b.IsReady())
+
+	mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false, LastValidated: time.Now(), ConsecutiveFailures: 5})
+	require.True(t, b.IsReady(), "backend outage must not make the broker unready")
+
+	added := createTestManagerFromConfig(t, config.MCPServer{Name: "s2", State: string(mcpv1.ServerStateEnabled)})
+	b.mcpLock.Lock()
+	b.mcpServers["s2"] = upstream.NewActiveForTesting(added)
+	b.mcpLock.Unlock()
+	require.True(t, b.IsReady(), "a newly added server must not make the broker unready")
 }
 
 // TestResourcePrefixAllowlist verifies the regex pattern accepts valid
