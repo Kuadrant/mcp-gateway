@@ -19,6 +19,7 @@ import (
 	"github.com/Kuadrant/mcp-gateway/internal/config"
 	mcpotel "github.com/Kuadrant/mcp-gateway/internal/otel"
 	"github.com/Kuadrant/mcp-gateway/internal/protocol"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -288,8 +289,9 @@ type MCPManager struct {
 	done            chan struct{} // closed when the event loop exits
 	status          ServerValidationStatus
 
-	// consecutiveFailures counts connect/ping failures since the last
-	// healthy pass. only touched from the event loop goroutine.
+	// consecutiveFailures counts connect and ping failures, and tools/list
+	// calls that got no answer, since the last healthy pass. only touched
+	// from the event loop goroutine.
 	consecutiveFailures int
 
 	// ttlPolling is set once the poll interval is derived from 2026 TTL hints,
@@ -587,7 +589,6 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.handleConnectionFailure(ctx, span, fmt.Errorf("upstream mcp failed to ping server %s : %w", man.mcp.ID(), err), numberOfTools, numberOfPrompts)
 		return
 	}
-	man.consecutiveFailures = 0
 	man.logger.Info("upstream negotiated", "name", man.mcp.GetName(), "upstream", man.mcp.ID(), "supported-versions", man.mcp.SupportedVersions())
 	if man.onConnect != nil {
 		versions := slices.Sorted(slices.Values(man.mcp.SupportedVersions()))
@@ -606,6 +607,7 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.status.Name = man.MCPName()
 		man.status.Ready = true
 		man.status.Message = "userSpecificList server healthy, tools fetched per-user"
+		man.consecutiveFailures = 0
 		man.resetBackoff()
 		return
 	}
@@ -622,6 +624,12 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.discoveryDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(serverAttr))
 		if err != nil {
 			toolErr = fmt.Errorf("upstream mcp failed to list tools server %s : %w", man.mcp.ID(), err)
+			if !upstreamAnswered(err) {
+				// Ping is a no-op for a stateless upstream, so a list that got no
+				// answer is the only sign that it is down (#1702)
+				man.handleConnectionFailure(ctx, span, toolErr, numberOfTools, numberOfPrompts)
+				return
+			}
 			man.recordBackendError(span, toolErr)
 			man.logger.ErrorContext(ctx, "failed to list tools", "upstream mcp server", man.mcp.ID(), "error", toolErr)
 		} else {
@@ -715,6 +723,12 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		} else {
 			man.discoveryTotal.Add(ctx, 1, metric.WithAttributes(serverAttr, attribute.String("status", "success")))
 		}
+	}
+	// the tools/list above got an answer (an error from the upstream still
+	// means it is up). A pass that listed nothing only proves that through a
+	// real ping, which a stateless upstream does not have.
+	if man.shouldFetchTools(event) || !man.mcp.UsesStatelessProtocol() {
+		man.consecutiveFailures = 0
 	}
 
 	var promptErr error
@@ -1074,6 +1088,25 @@ func (man *MCPManager) StatefulOutputSchema(served string) (schema any, known bo
 	}
 	schema, known = man.statefulOutputSchemas[served]
 	return schema, known
+}
+
+// JSON-RPC codes the sdk uses for its own failures, not for an upstream's
+// answer: client closing, server closing, and ErrRejected, which it wraps
+// around a request that got no response (EOF, reset, 5xx, header timeout).
+var sdkErrorCodes = []int64{-32003, -32004, -32005}
+
+// upstreamAnswered reports whether err carries a JSON-RPC error the upstream
+// sent back. Such an upstream is up, even when the sdk also wraps the error
+// in ErrRejected for a non-2xx status; it wraps the upstream's error first, so
+// errors.As finds it. Hitting MaxListPages means every page was answered.
+// Anything else (connection errors, a truncated or undecodable body, a
+// deadline) means the request got no answer.
+func upstreamAnswered(err error) bool {
+	if errors.Is(err, ErrPageLimitExceeded) {
+		return true
+	}
+	var rpcErr *jsonrpc.Error
+	return errors.As(err, &rpcErr) && !slices.Contains(sdkErrorCodes, rpcErr.Code)
 }
 
 // getTools return the existing, and new tools. Must only be called from the Start() event loop.
