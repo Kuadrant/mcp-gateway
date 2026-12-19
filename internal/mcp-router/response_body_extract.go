@@ -6,7 +6,32 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/Kuadrant/mcp-gateway/internal/routing"
 )
+
+// member names of the structs below, for decodeMembers
+var (
+	jsonRPCMembers     = [][]byte{[]byte("jsonrpc"), []byte("id"), []byte("method"), []byte("params"), []byte("result"), []byte("error")}
+	resultMembers      = [][]byte{[]byte("content"), []byte("isError"), []byte("resultType")}
+	contentMembers     = [][]byte{[]byte("type"), []byte("text")}
+	progressMembers    = [][]byte{[]byte("message")}
+	logMembers         = [][]byte{[]byte("logger"), []byte("data")}
+	elicitationMembers = [][]byte{[]byte("message"), []byte("url"), []byte("requestedSchema")}
+	samplingMembers    = [][]byte{[]byte("systemPrompt"), []byte("messages")}
+)
+
+// decodeMembers unmarshals data into v and rejects it if one of members
+// appears more than once under any case variant. encoding/json fills a field
+// from every case variant and keeps the last, while TS and Python clients
+// only read the exact name, so "params" next to "PARAMS" would have us check
+// a different value than the client reads.
+func decodeMembers(data []byte, v any, members [][]byte) error {
+	if err := json.Unmarshal(data, v); err != nil {
+		return err
+	}
+	return routing.CheckDuplicateMembers(data, members)
+}
 
 // extractToolResponseText pulls out and joins all the text from a tool
 // call's result, whether it's plain JSON or an SSE stream. isError reports
@@ -109,8 +134,8 @@ type toolResultContent struct {
 }
 
 type toolCallResultPayload struct {
-	Content []toolResultContent `json:"content"`
-	IsError bool                `json:"isError"`
+	Content []json.RawMessage `json:"content"`
+	IsError bool              `json:"isError"`
 	// raw so an odd value from a 2025 upstream can't fail the decode
 	ResultType json.RawMessage `json:"resultType"`
 }
@@ -132,7 +157,7 @@ func isInputRequired(raw json.RawMessage) bool {
 func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequired, ok bool) {
 	// reuse jsonRPCMessage from elicitation.go
 	var msg jsonRPCMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
+	if err := decodeMembers(data, &msg, jsonRPCMembers); err != nil {
 		return nil, false, false, false
 	}
 	if len(msg.Result) == 0 {
@@ -142,12 +167,16 @@ func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequi
 		return nil, false, false, len(msg.Error) != 0
 	}
 	var payload toolCallResultPayload
-	if err := json.Unmarshal(msg.Result, &payload); err != nil {
+	if err := decodeMembers(msg.Result, &payload, resultMembers); err != nil {
 		return nil, false, false, false
 	}
 	for i := range payload.Content {
-		if payload.Content[i].Type == "text" && payload.Content[i].Text != "" {
-			texts = append(texts, payload.Content[i].Text)
+		var c toolResultContent
+		if err := decodeMembers(payload.Content[i], &c, contentMembers); err != nil {
+			return nil, false, false, false
+		}
+		if c.Type == "text" && c.Text != "" {
+			texts = append(texts, c.Text)
 		}
 	}
 	return texts, payload.IsError, isInputRequired(payload.ResultType), true
@@ -165,7 +194,7 @@ func extractEventsText(events [][]byte) (text []byte, ok bool) {
 			continue
 		}
 		var msg jsonRPCMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeMembers(data, &msg, jsonRPCMembers); err != nil {
 			return nil, false
 		}
 		if len(msg.Params) == 0 {
@@ -187,7 +216,7 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 		var p struct {
 			Message string `json:"message"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeMembers(raw, &p, progressMembers); err != nil {
 			return false
 		}
 		appendNonEmpty(texts, p.Message)
@@ -196,7 +225,7 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 			Logger string `json:"logger"`
 			Data   any    `json:"data"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeMembers(raw, &p, logMembers); err != nil {
 			return false
 		}
 		appendNonEmpty(texts, p.Logger)
@@ -207,7 +236,7 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 			URL             string `json:"url"`
 			RequestedSchema any    `json:"requestedSchema"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeMembers(raw, &p, elicitationMembers); err != nil {
 			return false
 		}
 		appendNonEmpty(texts, p.Message)
@@ -219,7 +248,7 @@ func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool
 			SystemPrompt string `json:"systemPrompt"`
 			Messages     any    `json:"messages"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeMembers(raw, &p, samplingMembers); err != nil {
 			return false
 		}
 		appendNonEmpty(texts, p.SystemPrompt)

@@ -2083,6 +2083,14 @@ func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
 			},
 		},
 		{
+			name:    "case-variant params hiding notification text fails closed",
+			checker: blockSecret,
+			chunks: []chunk{
+				{"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"secret\"},\"PARAMS\":{}}\n\n", ""},
+				{result, "FAILED"},
+			},
+		},
+		{
 			name:    "form feed before a result fails closed",
 			checker: allowAll,
 			chunks:  []chunk{{strings.Replace(result, "\ndata:", "\n\fdata:", 1), "FAILED"}},

@@ -286,3 +286,52 @@ func TestExtractEventsText(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractEventsText_CaseVariantMembersFailClosed(t *testing.T) {
+	// encoding/json reads every case variant into the same field and keeps
+	// the last, clients read only the exact name: these can't be checked as
+	// the client sees them
+	ev := func(data string) []byte { return []byte("event: message\ndata: " + data + "\n\n") }
+	for name, data := range map[string]string{
+		"params":             `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"BAD"},"PARAMS":{}}`,
+		"method":             `{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"BAD"},"METHOD":"sampling/createMessage"}`,
+		"progress message":   `{"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"BAD","MESSAGE":""}}`,
+		"log data":           `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"BAD","Data":null}}`,
+		"log logger":         `{"jsonrpc":"2.0","method":"notifications/message","params":{"logger":"BAD","LOGGER":""}}`,
+		"elicitation":        `{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"message":"BAD","Message":""}}`,
+		"elicitation url":    `{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"url":"BAD","URL":""}}`,
+		"elicitation schema": `{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"requestedSchema":{"title":"BAD"},"requestedschema":{}}}`,
+		"sampling prompt":    `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"systemPrompt":"BAD","SYSTEMPROMPT":""}}`,
+		"sampling messages":  `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":["BAD"],"Messages":[]}}`,
+		"unicode fold":       `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"BAD"},"paramſ":{}}`,
+		"escaped key":        `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"BAD"},"PARAMS":{}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ok := extractEventsText([][]byte{ev(data)})
+			require.False(t, ok)
+		})
+	}
+
+	// params of an unknown method decode into a map, which keeps both
+	// spellings, so every string is still checked
+	text, ok := extractEventsText([][]byte{ev(`{"jsonrpc":"2.0","method":"x/y","params":{"a":"one","A":"two"}}`)})
+	require.True(t, ok)
+	require.Equal(t, "A\ntwo\na\none", string(text))
+}
+
+func TestExtractToolResponseText_CaseVariantMembersFailClosed(t *testing.T) {
+	for name, body := range map[string]string{
+		"result":      `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"BAD"}]},"RESULT":{}}`,
+		"content":     `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"BAD"}],"Content":[]}}`,
+		"text":        `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"BAD","TEXT":""}]}}`,
+		"type":        `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"BAD","Type":"image"}]}}`,
+		"isError":     `{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true,"ISERROR":false}}`,
+		"resultType":  `{"jsonrpc":"2.0","id":1,"result":{"content":[],"resultType":"input_required","RESULTTYPE":"complete"}}`,
+		"sse wrapped": "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"BAD\"}]},\"RESULT\":{}}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, ok := extractToolResponseText([]byte(body))
+			require.False(t, ok)
+		})
+	}
+}
