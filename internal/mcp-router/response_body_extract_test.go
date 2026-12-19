@@ -335,3 +335,18 @@ func TestExtractToolResponseText_CaseVariantMembersFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractToolResponseText_ResponseWithRequestMembersFailsClosed(t *testing.T) {
+	// only result is checked, so params next to a result or error would reach
+	// the client unchecked
+	for name, body := range map[string]string{
+		"params with result": `{"jsonrpc":"2.0","id":1,"params":{"data":"BAD"},"result":{"content":[]}}`,
+		"method with result": `{"jsonrpc":"2.0","id":1,"method":"notifications/message","result":{"content":[]}}`,
+		"params with error":  `{"jsonrpc":"2.0","id":1,"method":"notifications/message","params":{"data":"BAD"},"error":{"code":1,"message":"x"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, ok := extractToolResponseText([]byte(body))
+			require.False(t, ok)
+		})
+	}
+}

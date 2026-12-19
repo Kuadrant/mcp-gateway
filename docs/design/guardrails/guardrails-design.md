@@ -235,7 +235,7 @@ Events are held until the tool result arrives, so nothing reaches the client unc
 4. On block or redact of a held event: the call ends with a tool error and nothing after it is forwarded (a request or notification can't be rewritten in place)
 5. Held bytes exceed `maxBodyBytes`: the call ends with a tool error (the response headers have already been sent, so the status can't change)
 
-Events made only of comment lines (keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout. Any other event is held, including one with fields but no data. An event with a lone CR, a BOM at the start of a line, or a line starting with whitespace fails closed with a tool error, because clients don't all read those the same way. The same goes for a message, SSE or JSON, that repeats a member the check reads under another case, such as `params` and `PARAMS`: Go fills the field from either spelling, while clients read only the exact name.
+Events made only of comment lines (keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout. Any other event is held, including one with fields but no data. An event with a lone CR, a BOM at the start of a line, or a line starting with whitespace fails closed with a tool error, because clients don't all read those the same way. The same goes for a message, SSE or JSON, that repeats a member the check reads under another case, such as `params` and `PARAMS`: Go fills the field from either spelling, while clients read only the exact name. A response that also carries `method` or `params` fails closed too, since only its `result` is checked.
 
 #### JSON responses (`application/json`)
 

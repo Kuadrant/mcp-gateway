@@ -160,6 +160,11 @@ func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequi
 	if err := decodeMembers(data, &msg, jsonRPCMembers); err != nil {
 		return nil, false, false, false
 	}
+	// a response never carries method or params: only result is checked
+	// here, so params riding along on one would reach the client unchecked
+	if msg.Method != "" || len(msg.Params) != 0 {
+		return nil, false, false, false
+	}
 	if len(msg.Result) == 0 {
 		// an error response has no tool result content to check either way;
 		// neither result nor error present means this isn't a decodable
