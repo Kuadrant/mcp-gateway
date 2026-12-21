@@ -624,9 +624,10 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.discoveryDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(serverAttr))
 		if err != nil {
 			toolErr = fmt.Errorf("upstream mcp failed to list tools server %s : %w", man.mcp.ID(), err)
-			if !upstreamAnswered(err) {
+			if man.mcp.UsesStatelessProtocol() && !upstreamAnswered(err) {
 				// Ping is a no-op for a stateless upstream, so a list that got no
-				// answer is the only sign that it is down (#1702)
+				// answer is the only sign that it is down (#1702). A stateful
+				// upstream already answered a real ping above.
 				man.handleConnectionFailure(ctx, span, toolErr, numberOfTools, numberOfPrompts)
 				return
 			}
