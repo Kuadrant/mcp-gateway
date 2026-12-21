@@ -291,8 +291,8 @@ gopkg.in/evanphx/json-patch.v4 v4.13.0 h1:czT3CmqEaQ1aanPc5SdlgQrrEIb8w/wwCvWWnf
 gopkg.in/evanphx/json-patch.v4 v4.13.0/go.mod h1:p8EYWUEYMpynmqDbY58zCKCFZw8pRWMG4EsWvDvM72M=
 gopkg.in/inf.v0 v0.9.1 h1:73M5CoZyi3ZLMOyDlQh031Cx6N9NDJ2Vvfl76EDAgDc=
 gopkg.in/inf.v0 v0.9.1/go.mod h1:cWUDdTG/fYaXco+Dcufb5Vnc6Gp2YChqWtbxRZE0mXw=
-istio.io/api v1.32.1 h1:smoH1LsLI03zNgZletPJD2WJCqYsAmxYs/a5RT/WXC4=
-istio.io/api v1.32.1/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
+istio.io/api v1.32.2 h1:Yg9XOMGcyB8RlpmLsWxqq02+B9wJi5S0+TMr261iBbc=
+istio.io/api v1.32.2/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
 istio.io/client-go v1.32.1 h1:v8g2wnOjvdshs9La20pAs8dkS7TXydhXqNuDTARk46E=
 istio.io/client-go v1.32.1/go.mod h1:+djqboGUc3kpfKJGaUE9N076VgmVRCz+Aikw9BPNsaY=
 k8s.io/api v0.37.4 h1:nsUhFkIZbo2sAv1lssWDFpB340LFBkdHbYrkvDBTD50=
