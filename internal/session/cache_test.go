@@ -716,3 +716,48 @@ func TestInMemoryCache_TTLExpiry(t *testing.T) {
 		}, 3*ttl, 10*time.Millisecond)
 	})
 }
+
+// RemoveServerSessionIf must only remove the mapping while it still holds
+// the expected upstream session, in both backends.
+func TestCache_RemoveServerSessionIf(t *testing.T) {
+	ctx := context.Background()
+	backends := map[string]func(t *testing.T) *Cache{
+		"in-memory": func(t *testing.T) *Cache {
+			cache, err := NewCache()
+			require.NoError(t, err)
+			return cache
+		},
+		"redis": func(t *testing.T) *Cache {
+			client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			cache, err := NewCache(WithRedisClient(client))
+			require.NoError(t, err)
+			return cache
+		},
+	}
+	for name, newCache := range backends {
+		t.Run(name, func(t *testing.T) {
+			cache := newCache(t)
+			_, err := cache.AddSession(ctx, "sess", "srv", "replacement", time.Hour)
+			require.NoError(t, err)
+			_, err = cache.AddSession(ctx, "sess", "other", "keep", time.Hour)
+			require.NoError(t, err)
+
+			removed, err := cache.RemoveServerSessionIf(ctx, "sess", "srv", "closed")
+			require.NoError(t, err)
+			require.False(t, removed, "a replaced mapping must not be removed")
+
+			removed, err = cache.RemoveServerSessionIf(ctx, "sess", "srv", "replacement")
+			require.NoError(t, err)
+			require.True(t, removed)
+
+			removed, err = cache.RemoveServerSessionIf(ctx, "missing", "srv", "replacement")
+			require.NoError(t, err)
+			require.False(t, removed)
+
+			sessions, err := cache.GetSession(ctx, "sess")
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{"other": "keep"}, sessions)
+		})
+	}
+}

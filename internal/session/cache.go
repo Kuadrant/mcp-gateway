@@ -160,6 +160,41 @@ func (c *Cache) RemoveServerSession(ctx context.Context, key, mcpServerID string
 	return c.extClient.HDel(ctx, key, mcpServerID).Err()
 }
 
+// removeServerSessionIfScript deletes a hash field only while it holds the
+// expected value, so a concurrent replacement is never removed.
+var removeServerSessionIfScript = redis.NewScript(`
+if redis.call("HGET", KEYS[1], ARGV[1]) == ARGV[2] then
+	return redis.call("HDEL", KEYS[1], ARGV[1])
+end
+return 0
+`)
+
+// RemoveServerSessionIf removes the server session only if it is still
+// mcpSession. reports whether it was removed.
+func (c *Cache) RemoveServerSessionIf(ctx context.Context, key, mcpServerID, mcpSession string) (bool, error) {
+	if c.inmemory != nil {
+		c.innerMu.Lock()
+		defer c.innerMu.Unlock()
+		val, ok := c.inmemory.Load(key)
+		if !ok {
+			return false, nil
+		}
+		existing := val.(map[string]string)
+		if current, ok := existing[mcpServerID]; !ok || current != mcpSession {
+			return false, nil
+		}
+		next := maps.Clone(existing)
+		delete(next, mcpServerID)
+		c.inmemory.Store(key, next)
+		return true, nil
+	}
+	n, err := removeServerSessionIfScript.Run(ctx, c.extClient, []string{key}, mcpServerID, mcpSession).Int()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // SetClientElicitation records that the client for this gateway session supports elicitation.
 // ttl sets the key expiry; pass 0 for no expiry, which also clears any
 // earlier one (a plain Redis SET).

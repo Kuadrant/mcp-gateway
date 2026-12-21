@@ -444,15 +444,7 @@ func (broker *mcpBrokerImpl) forgetUpstreamSession(gatewaySessionID, serverName,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sessions, err := broker.sessionCache.GetSession(ctx, gatewaySessionID)
-	if err != nil {
-		broker.logger.Debug("failed to read session cache for closed user session", "server", serverName, "error", err)
-		return
-	}
-	if sessions[serverName] != upstreamID {
-		return
-	}
-	if err := broker.sessionCache.RemoveServerSession(ctx, gatewaySessionID, serverName); err != nil {
+	if _, err := broker.sessionCache.RemoveServerSessionIf(ctx, gatewaySessionID, serverName, upstreamID); err != nil {
 		broker.logger.Debug("failed to remove closed user session from cache", "server", serverName, "error", err)
 	}
 }
