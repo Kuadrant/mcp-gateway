@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"math/big"
 	"reflect"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -60,8 +61,10 @@ func generateIntegrationTestCACertPEM() []byte {
 
 // mockMCPServerConfigReaderWriter is a mock for testing
 type mockMCPServerConfigReaderWriter struct {
-	upsertedServers map[string]config.MCPServer
-	removedServers  []string
+	upsertedServers  map[string]config.MCPServer
+	removedServers   []string
+	withdrawnServers []string
+	removeErr        error
 	// unresolvedGuardrails holds config namespaces with no resolved gateway guardrails
 	unresolvedGuardrails map[string]bool
 }
@@ -84,9 +87,12 @@ func (m *mockMCPServerConfigReaderWriter) UpsertMCPServer(ctx context.Context, s
 	return nil
 }
 
-func (m *mockMCPServerConfigReaderWriter) RemoveMCPServer(ctx context.Context, serverName string, _ ...string) error {
+func (m *mockMCPServerConfigReaderWriter) RemoveMCPServer(ctx context.Context, serverName string, keepNamespaces ...string) error {
 	m.removedServers = append(m.removedServers, serverName)
-	return nil
+	if len(keepNamespaces) == 0 {
+		m.withdrawnServers = append(m.withdrawnServers, serverName)
+	}
+	return m.removeErr
 }
 
 // createTestHTTPRoute creates an HTTPRoute for testing
@@ -497,6 +503,193 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 			Expect(currentRoute.Status.Parents).To(ContainElement(HaveField("ControllerName", MCPControllerName)))
 			Expect(currentRoute.Labels).To(HaveKeyWithValue(labelHTTPRoute, labelHTTPRouteValue))
 			Expect(currentRoute.Annotations).To(HaveKeyWithValue(httpRouteLabelAddedAnnotation, "true"))
+		})
+
+		publishWithSecretWriter := func(name, prefix string) (*MCPReconciler, client.ObjectKey, string) {
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: config.NamespaceName("default").Name, Namespace: "default"}}
+			DeferCleanup(func() error { return client.IgnoreNotFound(testK8sClient.Delete(ctx, secret)) })
+			registration := createTestMCPServerRegistration(name, "default", httpRouteName, prefix)
+			registration.Finalizers = []string{mcpGatewayFinalizer}
+			Expect(testK8sClient.Create(ctx, registration)).To(Succeed())
+			if name != resourceName {
+				DeferCleanup(func() error {
+					current := &mcpv1.MCPServerRegistration{}
+					if err := testK8sClient.Get(ctx, client.ObjectKeyFromObject(registration), current); err != nil {
+						return client.IgnoreNotFound(err)
+					}
+					current.Finalizers = nil
+					if err := testK8sClient.Update(ctx, current); err != nil {
+						return client.IgnoreNotFound(err)
+					}
+					return client.IgnoreNotFound(testK8sClient.Delete(ctx, current))
+				})
+			}
+			key := client.ObjectKeyFromObject(registration)
+			waitForMCPServerRegistrationCacheSync(ctx, key)
+			reconciler := newMCPServerReconciler(newMockMCPServerConfigReaderWriter())
+			reconciler.ConfigReaderWriter = &config.SecretReaderWriter{
+				Client: testK8sClient, DirectAPIReader: testK8sClient, Scheme: testK8sClient.Scheme(),
+				Logger: slog.New(slog.NewTextHandler(GinkgoWriter, nil)),
+			}
+			serverName := mcpServerName(registration)
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				g.Expect(err).NotTo(HaveOccurred())
+				current := &mcpv1.MCPServerRegistration{}
+				g.Expect(testIndexedClient.Get(ctx, key, current)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, "Ready")).To(BeTrue())
+				published := &corev1.Secret{}
+				g.Expect(testK8sClient.Get(ctx, config.NamespaceName("default"), published)).To(Succeed())
+				g.Expect(string(published.Data["config.yaml"])).To(ContainSubstring(serverName))
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			return reconciler, key, serverName
+		}
+
+		configContains := func(ns, serverName string) (bool, error) {
+			secret := &corev1.Secret{}
+			if err := testK8sClient.Get(ctx, config.NamespaceName(ns), secret); err != nil {
+				if errors.IsNotFound(err) {
+					return false, nil
+				}
+				return false, err
+			}
+			return strings.Contains(string(secret.Data["config.yaml"]), serverName), nil
+		}
+
+		moveRouteToNewGateway := func() string {
+			const namespace = "kube-system"
+			gateway := createTestGateway("moved-gw", namespace, "test.mcp.local")
+			extension := createTestMCPGatewayExtension("moved-ext", namespace, gateway.Name, namespace)
+			for _, obj := range []client.Object{gateway, extension} {
+				Expect(testK8sClient.Create(ctx, obj)).To(Succeed())
+				DeferCleanup(func() error { return client.IgnoreNotFound(testK8sClient.Delete(ctx, obj)) })
+			}
+			movedSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: config.NamespaceName(namespace).Name, Namespace: namespace}}
+			DeferCleanup(func() error { return client.IgnoreNotFound(testK8sClient.Delete(ctx, movedSecret)) })
+
+			routeKey := types.NamespacedName{Name: httpRouteName, Namespace: "default"}
+			Eventually(func(g Gomega) {
+				route := &gatewayv1.HTTPRoute{}
+				g.Expect(testK8sClient.Get(ctx, routeKey, route)).To(Succeed())
+				route.Spec.ParentRefs = []gatewayv1.ParentReference{{
+					Name: gatewayv1.ObjectName(gateway.Name), Namespace: ptr.To(gatewayv1.Namespace(namespace)),
+				}}
+				g.Expect(testK8sClient.Update(ctx, route)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			Eventually(func(g Gomega) {
+				route := &gatewayv1.HTTPRoute{}
+				g.Expect(testK8sClient.Get(ctx, routeKey, route)).To(Succeed())
+				parents := []gatewayv1.RouteParentStatus{}
+				for i := range route.Status.Parents {
+					if route.Status.Parents[i].ControllerName == MCPControllerName {
+						parents = append(parents, route.Status.Parents[i])
+					}
+				}
+				g.Expect(parents).NotTo(BeEmpty(), "the old gateway's MCP entry must still be recorded")
+				parents = append(parents, gatewayv1.RouteParentStatus{
+					ControllerName: "test.example.com/gateway-controller",
+					ParentRef: gatewayv1.ParentReference{
+						Name: gatewayv1.ObjectName(gateway.Name), Namespace: ptr.To(gatewayv1.Namespace(namespace)),
+					},
+					Conditions: []metav1.Condition{{
+						Type: string(gatewayv1.GatewayConditionAccepted), Status: metav1.ConditionTrue,
+						LastTransitionTime: metav1.Now(), Reason: "Accepted",
+					}},
+				})
+				g.Expect(setHTTPRouteParentStatuses(ctx, route, parents)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			return namespace
+		}
+
+		expectMovedConfig := func(reconciler *MCPReconciler, key client.ObjectKey, serverName, namespace string) {
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				g.Expect(err).NotTo(HaveOccurred())
+				inNew, err := configContains(namespace, serverName)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(inNew).To(BeTrue(), "config must be published for the new gateway")
+				inOld, err := configContains("default", serverName)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(inOld).To(BeFalse(), "config must be withdrawn from the old gateway")
+			}, testTimeout, testRetryInterval).Should(Succeed())
+		}
+
+		It("should withdraw published config when its HTTPRoute is deleted", func() {
+			reconciler, key, serverName := publishWithSecretWriter(resourceName, "test_")
+
+			deleteTestHTTPRoute(ctx, httpRouteName, "default")
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				g.Expect(err).NotTo(HaveOccurred())
+				current := &mcpv1.MCPServerRegistration{}
+				g.Expect(testK8sClient.Get(ctx, key, current)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, "Ready")).To(BeFalse())
+				published, err := configContains("default", serverName)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(published).To(BeFalse(), "config must not keep a server whose route is gone")
+			}, testTimeout, testRetryInterval).Should(Succeed())
+		})
+
+		It("should withdraw published config when its HTTPRoute is deleted after a failed reconcile", func() {
+			reconciler, key, serverName := publishWithSecretWriter(resourceName, "test_")
+
+			Eventually(func(g Gomega) {
+				current := &mcpv1.MCPServerRegistration{}
+				g.Expect(testK8sClient.Get(ctx, key, current)).To(Succeed())
+				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: "Ready", Status: metav1.ConditionFalse, Reason: conditionReasonNotReady,
+					Message: "transient lookup error", ObservedGeneration: current.Generation,
+				})
+				g.Expect(testK8sClient.Status().Update(ctx, current)).To(Succeed())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+			Eventually(func(g Gomega) {
+				current := &mcpv1.MCPServerRegistration{}
+				g.Expect(testIndexedClient.Get(ctx, key, current)).To(Succeed())
+				g.Expect(meta.IsStatusConditionFalse(current.Status.Conditions, "Ready")).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+
+			deleteTestHTTPRoute(ctx, httpRouteName, "default")
+			Eventually(func() bool {
+				route := &gatewayv1.HTTPRoute{}
+				return errors.IsNotFound(testIndexedClient.Get(ctx, types.NamespacedName{Name: httpRouteName, Namespace: "default"}, route))
+			}, testTimeout, testRetryInterval).Should(BeTrue())
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			published, err := configContains("default", serverName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(published).To(BeFalse(), "config must not keep a server whose route is gone")
+		})
+
+		It("should mark a published server Ready even when cleanup of other configs fails", func() {
+			mcpsr := createTestMCPServerRegistration(resourceName, "default", httpRouteName, "test_")
+			mcpsr.Finalizers = []string{mcpGatewayFinalizer}
+			Expect(testK8sClient.Create(ctx, mcpsr)).To(Succeed())
+			configWriter := newMockMCPServerConfigReaderWriter()
+			configWriter.removeErr = fmt.Errorf("malformed config secret")
+			reconciler := newMCPServerReconciler(configWriter)
+			waitForMCPServerRegistrationCacheSync(ctx, mcpsrNamespacedName)
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
+				g.Expect(err).To(MatchError(configWriter.removeErr))
+				current := &mcpv1.MCPServerRegistration{}
+				g.Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, current)).To(Succeed())
+				g.Expect(meta.IsStatusConditionTrue(current.Status.Conditions, "Ready")).To(BeTrue())
+			}, testTimeout, testRetryInterval).Should(Succeed())
+		})
+
+		It("should withdraw config from the old gateway when its HTTPRoute moves to another gateway", func() {
+			reconciler, key, serverName := publishWithSecretWriter(resourceName, "test_")
+			namespace := moveRouteToNewGateway()
+			expectMovedConfig(reconciler, key, serverName, namespace)
+		})
+
+		It("should withdraw config from the old gateway for every registration sharing a moved HTTPRoute", func() {
+			reconciler, key, serverName := publishWithSecretWriter(resourceName, "test_")
+			_, otherKey, otherServerName := publishWithSecretWriter("shared-mcpsr", "shared_")
+			namespace := moveRouteToNewGateway()
+			expectMovedConfig(reconciler, key, serverName, namespace)
+			expectMovedConfig(reconciler, otherKey, otherServerName, namespace)
 		})
 
 		It("should add finalizer on first reconcile", func() {
@@ -2946,6 +3139,8 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 					g.Expect(reconcileErr).NotTo(HaveOccurred())
 					g.Expect(configWriter.upsertedServers).NotTo(BeEmpty())
 				}, testTimeout, testRetryInterval).Should(Succeed())
+				configWriter.removedServers = nil
+				configWriter.withdrawnServers = nil
 
 				// simulate the secret disappearing and re-reconcile
 				Expect(testK8sClient.Delete(ctx, secret)).To(Succeed())
@@ -2960,7 +3155,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 				Eventually(func(g Gomega) {
 					_, reconcileErr := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
 					g.Expect(reconcileErr).NotTo(HaveOccurred())
-					g.Expect(configWriter.removedServers).To(ContainElement(fmt.Sprintf("default/%s", resourceName)))
+					g.Expect(configWriter.withdrawnServers).To(ContainElement(fmt.Sprintf("default/%s", resourceName)))
 
 					updated := &mcpv1.MCPServerRegistration{}
 					g.Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, updated)).To(Succeed())
@@ -3021,6 +3216,8 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 					g.Expect(reconcileErr).NotTo(HaveOccurred())
 					g.Expect(configWriter.upsertedServers).NotTo(BeEmpty())
 				}, testTimeout, testRetryInterval).Should(Succeed())
+				configWriter.removedServers = nil
+				configWriter.withdrawnServers = nil
 
 				// simulate the secret becoming invalid (e.g. edited to drop
 				// the managed label) and re-reconcile
@@ -3035,7 +3232,7 @@ var _ = Describe("MCPServerRegistration Controller", func() {
 				Eventually(func(g Gomega) {
 					_, reconcileErr := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: mcpsrNamespacedName})
 					g.Expect(reconcileErr).NotTo(HaveOccurred())
-					g.Expect(configWriter.removedServers).To(ContainElement(fmt.Sprintf("default/%s", resourceName)))
+					g.Expect(configWriter.withdrawnServers).To(ContainElement(fmt.Sprintf("default/%s", resourceName)))
 
 					updated := &mcpv1.MCPServerRegistration{}
 					g.Expect(testK8sClient.Get(ctx, mcpsrNamespacedName, updated)).To(Succeed())
