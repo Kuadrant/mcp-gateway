@@ -1090,10 +1090,16 @@ func (man *MCPManager) StatefulOutputSchema(served string) (schema any, known bo
 	return schema, known
 }
 
-// JSON-RPC codes the sdk uses for its own failures, not for an upstream's
-// answer: client closing, server closing, and ErrRejected, which it wraps
-// around a request that got no response (EOF, reset, 5xx, header timeout).
-var sdkErrorCodes = []int64{-32003, -32004, -32005}
+// the sdk's own JSON-RPC errors (jsonrpc2.ErrClientClosing, ErrServerClosing
+// and ErrRejected, which it wraps around a request that got no response: EOF,
+// reset, 5xx, header timeout). they are unexported, so match the whole value:
+// an error the upstream sent back is decoded from the wire with its own
+// message, even if it reuses one of these codes.
+var sdkErrors = []jsonrpc.Error{
+	{Code: -32003, Message: "client is closing"},
+	{Code: -32004, Message: "server is closing"},
+	{Code: -32005, Message: "rejected by transport"},
+}
 
 // upstreamAnswered reports whether err carries a JSON-RPC error the upstream
 // sent back. Such an upstream is up, even when the sdk also wraps the error
@@ -1101,12 +1107,21 @@ var sdkErrorCodes = []int64{-32003, -32004, -32005}
 // errors.As finds it. Hitting MaxListPages means every page was answered.
 // Anything else (connection errors, a truncated or undecodable body, a
 // deadline) means the request got no answer.
+//
+// The sdk turns -32003 and -32004 into mcp.ErrConnectionClosed and drops the
+// JSON-RPC error, whether the upstream sent it or the connection closed here,
+// so an upstream answering with those codes still counts as no answer.
 func upstreamAnswered(err error) bool {
 	if errors.Is(err, ErrPageLimitExceeded) {
 		return true
 	}
 	var rpcErr *jsonrpc.Error
-	return errors.As(err, &rpcErr) && !slices.Contains(sdkErrorCodes, rpcErr.Code)
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	return !slices.ContainsFunc(sdkErrors, func(e jsonrpc.Error) bool {
+		return e.Code == rpcErr.Code && e.Message == rpcErr.Message && len(rpcErr.Data) == 0
+	})
 }
 
 // getTools return the existing, and new tools. Must only be called from the Start() event loop.

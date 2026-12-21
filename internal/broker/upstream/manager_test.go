@@ -2297,6 +2297,9 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 		{"page limit", fmt.Errorf(`%w: tools/list from upstream "test-server" exceeded %d pages`, ErrPageLimitExceeded, MaxListPages), 1},
 		// the sdk wraps the upstream's error in ErrRejected too when the status is not 2xx
 		{"JSON-RPC error with a 400", fmt.Errorf(`calling "tools/list": %w: %w: Bad Request`, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad cursor"}, rejected), 1},
+		// an upstream can send the codes the sdk uses for its own errors
+		{"upstream sends -32005", fmt.Errorf(`calling "tools/list": %w`, &jsonrpc.Error{Code: -32005, Message: "quota exceeded"}), 1},
+		{"upstream sends -32005 with a 400", fmt.Errorf(`calling "tools/list": %w: %w: Bad Request`, &jsonrpc.Error{Code: -32005, Message: "quota exceeded"}, rejected), 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2357,25 +2360,40 @@ func TestMCPManager_manage_StatelessListToolsFailuresOverHTTP(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		fail      func(w http.ResponseWriter)
+		fail      func(w http.ResponseWriter, id string)
 		wantTools int
 	}{
-		{"connection dropped", func(w http.ResponseWriter) {
+		{"connection dropped", func(w http.ResponseWriter, _ string) {
 			conn, _, err := http.NewResponseController(w).Hijack()
 			if err == nil {
 				_ = conn.Close()
 			}
 		}, 0},
-		{"truncated body", func(w http.ResponseWriter) {
+		{"truncated body", func(w http.ResponseWriter, _ string) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Length", "1000")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":`))
 		}, 0},
-		{"JSON-RPC error with a 400", func(w http.ResponseWriter) {
+		{"JSON-RPC error with a 400", func(w http.ResponseWriter, _ string) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad cursor"}}`))
+		}, 1},
+		{"upstream sends -32005 with a 200", func(w http.ResponseWriter, id string) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32005,"message":"upstream says no"}}`))
+		}, 1},
+		// the sdk turns this into mcp.ErrConnectionClosed without the JSON-RPC
+		// error, the same as a local close, so it can only count as no answer
+		{"upstream sends -32003 with a 200", func(w http.ResponseWriter, id string) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32003,"message":"going away"}}`))
+		}, 0},
+		{"upstream sends -32005 with a 400", func(w http.ResponseWriter, _ string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"upstream says no"}}`))
 		}, 1},
 	}
 	for _, tt := range tests {
@@ -2392,7 +2410,11 @@ func TestMCPManager_manage_StatelessListToolsFailuresOverHTTP(t *testing.T) {
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				if failing.Load() && bytes.Contains(body, []byte(`"tools/list"`)) {
-					tt.fail(w)
+					var m struct {
+						ID json.RawMessage `json:"id"`
+					}
+					_ = json.Unmarshal(body, &m)
+					tt.fail(w, string(m.ID))
 					return
 				}
 				req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream.URL+r.URL.Path, bytes.NewReader(body)) //nolint:gosec // proxies to the local httptest upstream
