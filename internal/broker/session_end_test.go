@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,6 +110,37 @@ func TestBrokerIdleEviction_KeepsRouterSessionState_ResurrectedSession(t *testin
 	require.Eventually(t, func() bool {
 		return h.liveSize() == 0
 	}, 5*time.Second, 20*time.Millisecond, "wrapper idle timer must close the session")
+
+	requireRouterStateKept(t, cache, sid)
+}
+
+// the broker closes its pooled upstream session on idle eviction, so the
+// mapping it cached for tools/call reuse must go with it; the router's own
+// state for other servers stays.
+func TestBrokerIdleEviction_ForgetsClosedPooledUpstreamSession(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	h, cache, jwtMgr := newSharedSessionHarness(t, func(h *brokerHarness) http.Handler {
+		return newIdleResurrectionStack(h, idle)
+	})
+	sid := jwtMgr.Generate()
+	seedRouterState(t, cache, sid)
+
+	var initCount atomic.Int32
+	upstreamTS := newTestMCPServer(&initCount, "upstream-sess")
+	defer upstreamTS.Close()
+	srv := userSpecificServer{id: "ns/user-server", name: "user-server", url: upstreamTS.URL, prefix: "us_"}
+
+	res := h.postToolsList(t, sid)
+	require.Equal(t, http.StatusOK, res.status)
+	pooled := seedUserSession(t, h.b, srv, sid)
+	_, err := cache.AddSession(context.Background(), sid, srv.name, pooled.ID(), time.Hour)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		sessions, _ := cache.GetSession(context.Background(), sid)
+		_, mapped := sessions[srv.name]
+		return h.liveSize() == 0 && poolSize(h.b) == 0 && !mapped
+	}, 5*time.Second, 20*time.Millisecond, "closed pooled session mapping must be removed")
 
 	requireRouterStateKept(t, cache, sid)
 }

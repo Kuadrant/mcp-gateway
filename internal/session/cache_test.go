@@ -654,7 +654,23 @@ func TestInMemoryCache_TTLExpiry(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, cache.SetClientElicitation(ctx, "sess", 0))
 
-		require.Never(t, gone(cache, "sess"), 3*ttl, 10*time.Millisecond)
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			elicitation, _ := cache.GetClientElicitation(ctx, "sess")
+			return len(sessions) == 0 || !elicitation
+		}, 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("zero ttl elicitation write clears the earlier expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", ttl))
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", 0))
+
+		require.Never(t, func() bool {
+			elicitation, _ := cache.GetClientElicitation(ctx, "sess")
+			return !elicitation
+		}, 3*ttl, 10*time.Millisecond)
 	})
 
 	t.Run("zero ttl write keeps the earlier expiry", func(t *testing.T) {

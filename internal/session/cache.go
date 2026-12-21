@@ -50,12 +50,18 @@ func (c *Cache) expireLocked(key string, ttl time.Duration) {
 	c.expiries[key] = timer
 }
 
-// forgetLocked drops the in-memory key and its expiry. callers hold innerMu.
-func (c *Cache) forgetLocked(key string) {
+// persistLocked clears the in-memory key's expiry, like Redis PERSIST.
+// callers hold innerMu.
+func (c *Cache) persistLocked(key string) {
 	if timer, ok := c.expiries[key]; ok {
 		timer.Stop()
 		delete(c.expiries, key)
 	}
+}
+
+// forgetLocked drops the in-memory key and its expiry. callers hold innerMu.
+func (c *Cache) forgetLocked(key string) {
+	c.persistLocked(key)
 	c.inmemory.Delete(key)
 }
 
@@ -155,14 +161,19 @@ func (c *Cache) RemoveServerSession(ctx context.Context, key, mcpServerID string
 }
 
 // SetClientElicitation records that the client for this gateway session supports elicitation.
-// ttl sets the key expiry; pass 0 for no expiry.
+// ttl sets the key expiry; pass 0 for no expiry, which also clears any
+// earlier one (a plain Redis SET).
 func (c *Cache) SetClientElicitation(ctx context.Context, gatewaySessionID string, ttl time.Duration) error {
 	key := clientElicitationPrefix + gatewaySessionID
 	if c.inmemory != nil {
 		c.innerMu.Lock()
 		defer c.innerMu.Unlock()
 		c.inmemory.Store(key, true)
-		c.expireLocked(key, ttl)
+		if ttl > 0 {
+			c.expireLocked(key, ttl)
+		} else {
+			c.persistLocked(key)
+		}
 		return nil
 	}
 	return c.extClient.Set(ctx, key, "1", ttl).Err()
