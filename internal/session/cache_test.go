@@ -618,3 +618,85 @@ func TestSetClientElicitation_TTL(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+// in-memory entries must expire with their ttl like Redis keys, otherwise
+// sessions that never end explicitly stay until restart.
+func TestInMemoryCache_TTLExpiry(t *testing.T) {
+	ctx := context.Background()
+	const ttl = 100 * time.Millisecond
+
+	gone := func(cache *Cache, sid string) func() bool {
+		return func() bool {
+			sessions, _ := cache.GetSession(ctx, sid)
+			elicitation, _ := cache.GetClientElicitation(ctx, sid)
+			return len(sessions) == 0 && !elicitation
+		}
+	}
+
+	t.Run("session hash and elicitation flag expire", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetUserToken(ctx, "sess", "srv", "Bearer pat", ttl))
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", ttl))
+
+		require.Eventually(t, gone(cache, "sess"), 2*time.Second, 10*time.Millisecond)
+		_, hasToken, err := cache.GetUserToken(ctx, "sess", "srv")
+		require.NoError(t, err)
+		require.False(t, hasToken)
+	})
+
+	t.Run("zero ttl keeps the entry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", 0)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", 0))
+
+		require.Never(t, gone(cache, "sess"), 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("zero ttl write keeps the earlier expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv2", "remote2", 0)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a later write extends the expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv2", "remote2", time.Hour)
+		require.NoError(t, err)
+
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) != 2
+		}, 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("delete then re-add is not removed by the old timer", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		require.NoError(t, cache.DeleteSessions(ctx, "sess"))
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", 0)
+		require.NoError(t, err)
+
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) == 0
+		}, 3*ttl, 10*time.Millisecond)
+	})
+}

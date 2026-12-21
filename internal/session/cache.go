@@ -17,10 +17,46 @@ const userTokenFieldPrefix = "token:"
 
 // Cache implements a cache
 type Cache struct {
-	inmemory      *sync.Map
-	innerMu       sync.Mutex // serializes copy-on-write mutations on inner map[string]string values
+	inmemory *sync.Map
+	innerMu  sync.Mutex // serializes copy-on-write mutations on inner map[string]string values
+	// expiries holds the in-memory expiry timer per key, guarded by innerMu;
+	// mirrors Redis key TTLs so entries go when the gateway session ends
+	expiries      map[string]*time.Timer
 	extClient     *redis.Client
 	encryptionKey []byte
+}
+
+// expireLocked sets the in-memory key's expiry to ttl from now, replacing
+// any earlier one, like Redis EXPIRE. ttl <= 0 keeps the current expiry.
+// callers hold innerMu.
+func (c *Cache) expireLocked(key string, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	if old, ok := c.expiries[key]; ok {
+		old.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(ttl, func() {
+		c.innerMu.Lock()
+		defer c.innerMu.Unlock()
+		// a refreshed or deleted key has moved on to another timer
+		if c.expiries[key] != timer {
+			return
+		}
+		delete(c.expiries, key)
+		c.inmemory.Delete(key)
+	})
+	c.expiries[key] = timer
+}
+
+// forgetLocked drops the in-memory key and its expiry. callers hold innerMu.
+func (c *Cache) forgetLocked(key string) {
+	if timer, ok := c.expiries[key]; ok {
+		timer.Stop()
+		delete(c.expiries, key)
+	}
+	c.inmemory.Delete(key)
 }
 
 // KeyExists checks if a key exists in the cache
@@ -58,8 +94,8 @@ func (c *Cache) DeleteSessions(ctx context.Context, key ...string) error {
 		c.innerMu.Lock()
 		defer c.innerMu.Unlock()
 		for _, k := range key {
-			c.inmemory.Delete(k)
-			c.inmemory.Delete(clientElicitationPrefix + k)
+			c.forgetLocked(k)
+			c.forgetLocked(clientElicitationPrefix + k)
 		}
 		return nil
 	}
@@ -71,7 +107,7 @@ func (c *Cache) DeleteSessions(ctx context.Context, key ...string) error {
 }
 
 // AddSession will add a session under the key. If the key exists it will append that session.
-// ttl sets the expiry on the Redis hash key; pass 0 for no expiry (in-memory mode ignores ttl).
+// ttl sets the expiry on the hash key; pass 0 to keep the current expiry.
 func (c *Cache) AddSession(ctx context.Context, key, mcpServerID, mcpSession string, ttl time.Duration) (bool, error) {
 	if c.inmemory != nil {
 		c.innerMu.Lock()
@@ -86,6 +122,7 @@ func (c *Cache) AddSession(ctx context.Context, key, mcpServerID, mcpSession str
 		}
 		next[mcpServerID] = mcpSession
 		c.inmemory.Store(key, next)
+		c.expireLocked(key, ttl)
 		return true, nil
 	}
 	pipe := c.extClient.Pipeline()
@@ -118,11 +155,14 @@ func (c *Cache) RemoveServerSession(ctx context.Context, key, mcpServerID string
 }
 
 // SetClientElicitation records that the client for this gateway session supports elicitation.
-// ttl sets the key expiry in Redis; pass 0 for no expiry (in-memory mode ignores ttl).
+// ttl sets the key expiry; pass 0 for no expiry.
 func (c *Cache) SetClientElicitation(ctx context.Context, gatewaySessionID string, ttl time.Duration) error {
 	key := clientElicitationPrefix + gatewaySessionID
 	if c.inmemory != nil {
+		c.innerMu.Lock()
+		defer c.innerMu.Unlock()
 		c.inmemory.Store(key, true)
+		c.expireLocked(key, ttl)
 		return nil
 	}
 	return c.extClient.Set(ctx, key, "1", ttl).Err()
@@ -146,7 +186,7 @@ func (c *Cache) GetClientElicitation(ctx context.Context, gatewaySessionID strin
 }
 
 // SetUserToken stores a per-user upstream token in the session hash.
-// ttl sets the expiry on the Redis hash key; pass 0 for no expiry (in-memory mode ignores ttl).
+// ttl sets the expiry on the hash key; pass 0 to keep the current expiry.
 func (c *Cache) SetUserToken(ctx context.Context, sessionID, serverName, token string, ttl time.Duration) error {
 	field := userTokenFieldPrefix + serverName
 	if c.inmemory != nil {
@@ -162,6 +202,7 @@ func (c *Cache) SetUserToken(ctx context.Context, sessionID, serverName, token s
 		}
 		next[field] = token
 		c.inmemory.Store(sessionID, next)
+		c.expireLocked(sessionID, ttl)
 		return nil
 	}
 	value := token
@@ -259,6 +300,7 @@ func NewCache(opts ...func(*Cache)) (*Cache, error) {
 		return c, nil
 	}
 	c.inmemory = &sync.Map{}
+	c.expiries = map[string]*time.Timer{}
 	return c, nil
 }
 
