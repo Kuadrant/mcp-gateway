@@ -67,11 +67,8 @@ type MCPBroker interface {
 	// ValidateAllServers performs comprehensive validation of all registered servers and returns status
 	ValidateAllServers() StatusResponse
 
-	// IsReady reports whether the broker can serve traffic.
-	// Disabled servers are ignored.
-	// Returns true when no enabled upstream servers are configured (empty tool list is valid),
-	// or when at least one enabled upstream is healthy.
-	// Returns false when enabled servers are configured but none are currently ready.
+	// IsReady reports whether the initial config has been applied.
+	// Backend connectivity and subsequent config changes do not affect readiness.
 	IsReady() bool
 
 	// HandleStatusRequest handles HTTP status endpoint requests
@@ -105,6 +102,8 @@ type mcpBrokerImpl struct {
 	mcpServers map[config.UpstreamMCPID]upstream.ActiveMCPServer
 	// protects mcpServers
 	mcpLock sync.RWMutex
+	// initialConfigApplied stays true across backend outages and config reloads.
+	initialConfigApplied atomic.Bool
 	// reloadMu serialises OnConfigChange end to end: config.Notify runs each
 	// observer in its own goroutine and Stop deliberately runs outside
 	// mcpLock, so overlapping reloads could interleave. lock order is
@@ -581,7 +580,7 @@ func (m *mcpBrokerImpl) OnConfigChange(ctx context.Context, conf *config.MCPServ
 
 	// phase 2: stop them outside the lock, and strictly before starting
 	// replacements. Stop() blocks on session teardown (network I/O), so
-	// holding mcpLock would deadlock IsReady() and middleware readers; and
+	// holding mcpLock would block middleware readers; and
 	// its removeAllTools deletes tools by name with no ownership check, so
 	// a replacement that registered first would lose its tools until the
 	// next upstream change.
@@ -592,6 +591,7 @@ func (m *mcpBrokerImpl) OnConfigChange(ctx context.Context, conf *config.MCPServ
 
 	// phase 3: start new/replacement managers and swap derived state
 	m.startManagers(ctx, servers, virtualServers)
+	m.initialConfigApplied.Store(true)
 
 	m.logger.DebugContext(ctx, "Broker OnConfigChange done", "total servers", len(servers))
 }
@@ -1060,24 +1060,9 @@ func (m *mcpBrokerImpl) fetchResourcesFromServer(ctx context.Context, srv upstre
 	return out, nil
 }
 
-// IsReady reports whether the broker can serve traffic. Disabled servers are
-// ignored, so having only disabled servers is treated like having none.
-// Accesses m.mcpServers directly (lock already not held here) rather than
-// calling RegisteredMCPServers to avoid nested RLock under a pending writer.
+// IsReady reports whether the broker has applied its initial config snapshot.
 func (m *mcpBrokerImpl) IsReady() bool {
-	m.mcpLock.RLock()
-	defer m.mcpLock.RUnlock()
-	anyEnabled := false
-	for _, mgr := range m.mcpServers {
-		if !mgr.IsEnabled() {
-			continue
-		}
-		if mgr.GetStatus().Ready {
-			return true
-		}
-		anyEnabled = true
-	}
-	return !anyEnabled
+	return m.initialConfigApplied.Load()
 }
 
 // serverProtocolVersions returns the protocol versions the given upstream
