@@ -63,7 +63,12 @@ func (b *TableBuilder) AddPrefix(prefix string, route *ServerRoute) *TableBuilde
 // resource-federated servers, used to resolve a resources/read URI's
 // authority segment back to its owning server.
 func (b *TableBuilder) AddResourcePrefix(prefix string, route *ServerRoute) *TableBuilder {
-	b.resourcePrefixes[prefix] = route
+	key := EnsureSeparator(prefix)
+	// prefixes like "gh" and "gh_" share a key; keep the longer one, as the broker does
+	if existing, ok := b.resourcePrefixes[key]; ok && len(existing.Prefix) > len(route.Prefix) {
+		return b
+	}
+	b.resourcePrefixes[key] = route
 	return b
 }
 
