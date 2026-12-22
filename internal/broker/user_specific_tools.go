@@ -424,11 +424,29 @@ func (broker *mcpBrokerImpl) evictUserSession(gatewaySessionID, serverName strin
 func (broker *mcpBrokerImpl) evictUserSessions(gatewaySessionID string) {
 	prefix := gatewaySessionID + "/"
 	broker.userSessionPool.Range(func(key, _ any) bool {
-		if k, ok := key.(string); ok && strings.HasPrefix(k, prefix) {
-			broker.closePoolEntry(k)
+		k, ok := key.(string)
+		if !ok || !strings.HasPrefix(k, prefix) {
+			return true
+		}
+		if upstreamID := broker.closePoolEntry(k); upstreamID != "" {
+			broker.forgetUpstreamSession(gatewaySessionID, strings.TrimPrefix(k, prefix), upstreamID)
 		}
 		return true
 	})
+}
+
+// forgetUpstreamSession drops the shared cache mapping for an upstream
+// session the broker just closed, so tools/call routing does not reuse a
+// terminated ID. a mapping the router has since replaced is left alone.
+func (broker *mcpBrokerImpl) forgetUpstreamSession(gatewaySessionID, serverName, upstreamID string) {
+	if broker.sessionCache == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := broker.sessionCache.RemoveServerSessionIf(ctx, gatewaySessionID, serverName, upstreamID); err != nil {
+		broker.logger.Debug("failed to remove closed user session from cache", "server", serverName, "error", err)
+	}
 }
 
 // drainUserSessionPool closes every pooled upstream session. called on
@@ -442,13 +460,18 @@ func (broker *mcpBrokerImpl) drainUserSessionPool() {
 	})
 }
 
-func (broker *mcpBrokerImpl) closePoolEntry(key string) {
-	if val, loaded := broker.userSessionPool.LoadAndDelete(key); loaded {
-		cached := val.(*cachedUserSession)
-		if err := cached.session.Close(); err != nil {
-			broker.logger.Debug("failed to close pooled user session", "error", err)
-		}
+// closePoolEntry closes and removes a pooled session, returning its
+// upstream session ID, or "" if the key was not pooled.
+func (broker *mcpBrokerImpl) closePoolEntry(key string) string {
+	val, loaded := broker.userSessionPool.LoadAndDelete(key)
+	if !loaded {
+		return ""
 	}
+	cached := val.(*cachedUserSession)
+	if err := cached.session.Close(); err != nil {
+		broker.logger.Debug("failed to close pooled user session", "error", err)
+	}
+	return cached.session.ID()
 }
 
 // gatewaySessionTTL extracts the remaining TTL from a gateway session JWT

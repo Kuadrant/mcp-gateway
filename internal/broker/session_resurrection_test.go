@@ -61,11 +61,11 @@ func TestSessionResurrection_DeleteClosesAndEvicts(t *testing.T) {
 	res = h.do(t, http.MethodDelete, sid, "", nil)
 	require.Equal(t, http.StatusNoContent, res.status)
 
+	// the terminator runs in the compat layer's serveDELETE, not here
 	require.Eventually(t, func() bool {
-		_, terminated := h.terminated.Load(sid)
-		return h.liveSize() == 0 && poolSize(h.b) == 0 && terminated
+		return h.liveSize() == 0 && poolSize(h.b) == 0
 	}, 5*time.Second, 20*time.Millisecond,
-		"DELETE must close the resurrected session and fire pool eviction and terminator")
+		"DELETE must close the resurrected session and fire pool eviction")
 
 	// the JWT is still valid, so continued use resurrects again (parity
 	// with stateless validation on main)
@@ -105,7 +105,8 @@ func TestSessionResurrection_InvalidatedMidSessionClosedWith404(t *testing.T) {
 
 // idle eviction of an SDK-owned session must be invisible: the SDK's
 // SessionTimeout closes it, the InitializedHandler-wired cleanup releases
-// per-session state, and the same JWT keeps working via resurrection.
+// pod-local state without terminating the gateway session, and the same
+// JWT keeps working via resurrection.
 func TestSessionResurrection_IdleEvictionInvisible_SDKSession(t *testing.T) {
 	h := newResurrectionHarnessIdle(t, 300*time.Millisecond)
 	cs := h.connect(t)
@@ -120,12 +121,13 @@ func TestSessionResurrection_IdleEvictionInvisible_SDKSession(t *testing.T) {
 	seedUserSession(t, h.b, srv, sid)
 	require.Equal(t, 1, poolSize(h.b))
 
-	// no client requests: the SDK timeout closes the session and the full
-	// cleanup chain fires (pool eviction, terminator)
+	// no client requests: the SDK timeout closes the session and pod-local
+	// cleanup fires
 	require.Eventually(t, func() bool {
-		return poolSize(h.b) == 0 && h.isTerminated(sid)
+		return poolSize(h.b) == 0
 	}, 5*time.Second, 20*time.Millisecond,
 		"idle timeout must fire session-end cleanup")
+	require.False(t, h.isTerminated(sid), "idle eviction must not terminate the gateway session")
 
 	// invisibility: the same JWT still serves via resurrection
 	res := h.postToolsList(t, sid)
@@ -145,9 +147,10 @@ func TestSessionResurrection_IdleEvictionInvisible_ResurrectedSession(t *testing
 	require.Equal(t, 1, h.liveSize())
 
 	require.Eventually(t, func() bool {
-		return h.liveSize() == 0 && h.isTerminated(sid)
+		return h.liveSize() == 0
 	}, 5*time.Second, 20*time.Millisecond,
-		"wrapper idle timer must close the session and fire cleanup")
+		"wrapper idle timer must close the session")
+	require.False(t, h.isTerminated(sid), "idle eviction must not terminate the gateway session")
 
 	res = h.postToolsList(t, sid)
 	require.Equal(t, http.StatusOK, res.status)

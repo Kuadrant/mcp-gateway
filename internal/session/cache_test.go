@@ -618,3 +618,146 @@ func TestSetClientElicitation_TTL(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+// in-memory entries must expire with their ttl like Redis keys, otherwise
+// sessions that never end explicitly stay until restart.
+func TestInMemoryCache_TTLExpiry(t *testing.T) {
+	ctx := context.Background()
+	const ttl = 100 * time.Millisecond
+
+	gone := func(cache *Cache, sid string) func() bool {
+		return func() bool {
+			sessions, _ := cache.GetSession(ctx, sid)
+			elicitation, _ := cache.GetClientElicitation(ctx, sid)
+			return len(sessions) == 0 && !elicitation
+		}
+	}
+
+	t.Run("session hash and elicitation flag expire", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetUserToken(ctx, "sess", "srv", "Bearer pat", ttl))
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", ttl))
+
+		require.Eventually(t, gone(cache, "sess"), 2*time.Second, 10*time.Millisecond)
+		_, hasToken, err := cache.GetUserToken(ctx, "sess", "srv")
+		require.NoError(t, err)
+		require.False(t, hasToken)
+	})
+
+	t.Run("zero ttl keeps the entry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", 0)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", 0))
+
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			elicitation, _ := cache.GetClientElicitation(ctx, "sess")
+			return len(sessions) == 0 || !elicitation
+		}, 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("zero ttl elicitation write clears the earlier expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", ttl))
+		require.NoError(t, cache.SetClientElicitation(ctx, "sess", 0))
+
+		require.Never(t, func() bool {
+			elicitation, _ := cache.GetClientElicitation(ctx, "sess")
+			return !elicitation
+		}, 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("zero ttl write keeps the earlier expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv2", "remote2", 0)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a later write extends the expiry", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv2", "remote2", time.Hour)
+		require.NoError(t, err)
+
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) != 2
+		}, 3*ttl, 10*time.Millisecond)
+	})
+
+	t.Run("delete then re-add is not removed by the old timer", func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", ttl)
+		require.NoError(t, err)
+		require.NoError(t, cache.DeleteSessions(ctx, "sess"))
+		_, err = cache.AddSession(ctx, "sess", "srv", "remote", 0)
+		require.NoError(t, err)
+
+		require.Never(t, func() bool {
+			sessions, _ := cache.GetSession(ctx, "sess")
+			return len(sessions) == 0
+		}, 3*ttl, 10*time.Millisecond)
+	})
+}
+
+// RemoveServerSessionIf must only remove the mapping while it still holds
+// the expected upstream session, in both backends.
+func TestCache_RemoveServerSessionIf(t *testing.T) {
+	ctx := context.Background()
+	backends := map[string]func(t *testing.T) *Cache{
+		"in-memory": func(t *testing.T) *Cache {
+			cache, err := NewCache()
+			require.NoError(t, err)
+			return cache
+		},
+		"redis": func(t *testing.T) *Cache {
+			client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			cache, err := NewCache(WithRedisClient(client))
+			require.NoError(t, err)
+			return cache
+		},
+	}
+	for name, newCache := range backends {
+		t.Run(name, func(t *testing.T) {
+			cache := newCache(t)
+			_, err := cache.AddSession(ctx, "sess", "srv", "replacement", time.Hour)
+			require.NoError(t, err)
+			_, err = cache.AddSession(ctx, "sess", "other", "keep", time.Hour)
+			require.NoError(t, err)
+
+			removed, err := cache.RemoveServerSessionIf(ctx, "sess", "srv", "closed")
+			require.NoError(t, err)
+			require.False(t, removed, "a replaced mapping must not be removed")
+
+			removed, err = cache.RemoveServerSessionIf(ctx, "sess", "srv", "replacement")
+			require.NoError(t, err)
+			require.True(t, removed)
+
+			removed, err = cache.RemoveServerSessionIf(ctx, "missing", "srv", "replacement")
+			require.NoError(t, err)
+			require.False(t, removed)
+
+			sessions, err := cache.GetSession(ctx, "sess")
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{"other": "keep"}, sessions)
+		})
+	}
+}

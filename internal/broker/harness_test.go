@@ -102,16 +102,22 @@ func newResurrectionHarness(t *testing.T) *brokerHarness {
 func newResurrectionHarnessIdle(t *testing.T, idle time.Duration) *brokerHarness {
 	t.Helper()
 	return newBrokerHarness(t, func(h *brokerHarness) http.Handler {
-		inner := mcp.NewStreamableHTTPHandler(
-			func(*http.Request) *mcp.Server { return h.b.MCPServer() },
-			&mcp.StreamableHTTPOptions{SessionTimeout: idle},
-		)
-		h.wrapped = h.b.SessionResurrectionHandler(inner).(*sessionResurrectionHandler)
-		if idle > 0 {
-			h.wrapped.idleTimeout = idle
-		}
-		return h.wrapped
+		return newIdleResurrectionStack(h, idle)
 	})
+}
+
+// newIdleResurrectionStack builds the SDK handler wrapped with session
+// resurrection, with idle eviction armed on both when idle is non-zero.
+func newIdleResurrectionStack(h *brokerHarness, idle time.Duration) http.Handler {
+	inner := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return h.b.MCPServer() },
+		&mcp.StreamableHTTPOptions{SessionTimeout: idle},
+	)
+	h.wrapped = h.b.SessionResurrectionHandler(inner).(*sessionResurrectionHandler)
+	if idle > 0 {
+		h.wrapped.idleTimeout = idle
+	}
+	return h.wrapped
 }
 
 // newDiscoveryHarness serves the full /mcp stack with the discovery
