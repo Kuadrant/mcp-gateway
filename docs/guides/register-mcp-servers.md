@@ -269,7 +269,7 @@ You can temporarily disable a registered server without deleting it. Setting `st
 kubectl patch mcpsr my-mcp-server -n mcp-test --type merge -p '{"spec":{"state":"Disabled"}}'
 ```
 
-The status condition will show `Ready: False` with reason `Disabled`. Disabled servers are left out of the broker's readiness check, so disabling servers never makes the gateway unready. To re-enable:
+The status condition shows `Ready: False` with reason `Disabled`. Broker readiness depends on successfully applying the initial configuration, not on upstream connectivity. Disabling, re-enabling, adding, or removing servers does not change readiness. Check the broker `/status` endpoint for backend connectivity. To re-enable:
 
 ```bash
 kubectl patch mcpsr my-mcp-server -n mcp-test --type merge -p '{"spec":{"state":"Enabled"}}'

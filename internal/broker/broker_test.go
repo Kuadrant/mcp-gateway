@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -448,101 +449,75 @@ func TestToolHints(t *testing.T) {
 }
 
 func TestIsReady(t *testing.T) {
-	attempted := time.Now()
-	add := func(t *testing.T, b *mcpBrokerImpl, name string, state mcpv1.ServerState, status upstream.ServerValidationStatus) {
-		t.Helper()
-		mgr := createTestManagerFromConfig(t, config.MCPServer{Name: name, State: string(state)})
-		status.Name = name
-		mgr.SetStatusForTesting(status)
-		b.mcpServers[config.UpstreamMCPID(name)] = upstream.NewActiveForTesting(mgr)
-	}
-
-	tests := []struct {
-		name     string
-		setup    func(t *testing.T, b *mcpBrokerImpl)
-		expected bool
+	for _, tt := range []struct {
+		name    string
+		servers []*config.MCPServer
 	}{
+		{name: "empty config"},
 		{
-			name:     "no servers configured",
-			setup:    func(_ *testing.T, _ *mcpBrokerImpl) {},
-			expected: true,
-		},
-		{
-			name: "first attempt still in flight",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{})
+			name: "disabled server",
+			servers: []*config.MCPServer{
+				{Name: "disabled", State: string(mcpv1.ServerStateDisabled)},
 			},
-			expected: false,
 		},
-		{
-			name: "one attempted, one still in flight",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: true, LastValidated: attempted})
-				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{})
-			},
-			expected: false,
-		},
-		{
-			name: "all attempted, none reachable",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
-				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
-			},
-			expected: true,
-		},
-		{
-			name: "all attempted, all healthy",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: true, LastValidated: attempted})
-			},
-			expected: true,
-		},
-		{
-			name: "all servers disabled",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
-				add(t, b, "s2", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
-			},
-			expected: true,
-		},
-		{
-			name: "disabled server in flight is not waited for",
-			setup: func(t *testing.T, b *mcpBrokerImpl) {
-				add(t, b, "s1", mcpv1.ServerStateDisabled, upstream.ServerValidationStatus{})
-				add(t, b, "s2", mcpv1.ServerStateEnabled, upstream.ServerValidationStatus{Ready: false, LastValidated: attempted})
-			},
-			expected: true,
-		},
-	}
-
-	for _, tt := range tests {
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			b := NewBroker(logger).(*mcpBrokerImpl)
-			tt.setup(t, b)
-			require.Equal(t, tt.expected, b.IsReady())
+			b := NewBroker(logger)
+			t.Cleanup(func() { require.NoError(t, b.Shutdown(context.Background())) })
+
+			require.False(t, b.IsReady(), "no initial config has been applied")
+			require.False(t, b.IsReady(), "probing must not latch readiness")
+
+			b.OnConfigChange(t.Context(), &config.MCPServersConfig{Servers: tt.servers})
+			require.True(t, b.IsReady(), "applying the initial config makes the broker ready")
 		})
 	}
 }
 
-// TestIsReadyStaysReady verifies readiness latches after warm-up: neither a
-// backend going down nor a newly added server takes the broker out of service.
 func TestIsReadyStaysReady(t *testing.T) {
-	b := NewBroker(logger).(*mcpBrokerImpl)
-	mgr := createTestManagerFromConfig(t, config.MCPServer{Name: "s1", State: string(mcpv1.ServerStateEnabled)})
-	b.mcpServers["s1"] = upstream.NewActiveForTesting(mgr)
-	require.False(t, b.IsReady(), "not ready before the first attempt")
+	started := make(chan struct{}, 1)
+	gate, release := context.WithCancel(t.Context())
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-gate.Done():
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(up.Close)
+	t.Cleanup(release)
 
-	mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: true, LastValidated: time.Now()})
-	require.True(t, b.IsReady())
+	b := NewBroker(logger)
+	t.Cleanup(func() { require.NoError(t, b.Shutdown(context.Background())) })
+	server := &config.MCPServer{Name: "s1", URL: up.URL, State: string(mcpv1.ServerStateEnabled)}
+	b.OnConfigChange(t.Context(), &config.MCPServersConfig{Servers: []*config.MCPServer{server}})
 
-	mgr.SetStatusForTesting(upstream.ServerValidationStatus{Name: "s1", Ready: false, LastValidated: time.Now(), ConsecutiveFailures: 5})
-	require.True(t, b.IsReady(), "backend outage must not make the broker unready")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream connection attempt did not start")
+	}
+	require.True(t, b.IsReady(), "readiness must not wait for an upstream connection attempt")
+	status := b.ValidateAllServers()
+	require.Equal(t, 1, status.UnHealthyServers)
+	require.False(t, status.Servers[0].Ready)
+	require.True(t, status.Servers[0].LastValidated.IsZero(), "the first attempt is still in flight")
 
-	added := createTestManagerFromConfig(t, config.MCPServer{Name: "s2", State: string(mcpv1.ServerStateEnabled)})
-	b.mcpLock.Lock()
-	b.mcpServers["s2"] = upstream.NewActiveForTesting(added)
-	b.mcpLock.Unlock()
-	require.True(t, b.IsReady(), "a newly added server must not make the broker unready")
+	release()
+	b.RegisteredMCPServers()[server.ID()].Stop()
+	require.Positive(t, b.ValidateAllServers().Servers[0].ConsecutiveFailures)
+	require.True(t, b.IsReady(), "backend failure must not make the broker unready")
+
+	added := &config.MCPServer{Name: "s2", URL: up.URL, State: string(mcpv1.ServerStateEnabled)}
+	b.OnConfigChange(t.Context(), &config.MCPServersConfig{Servers: []*config.MCPServer{server, added}})
+	require.True(t, b.IsReady(), "adding a server must not make the broker unready")
+
+	b.OnConfigChange(t.Context(), &config.MCPServersConfig{})
+	require.True(t, b.IsReady(), "removing all servers must not make the broker unready")
 }
 
 // TestResourcePrefixAllowlist verifies the regex pattern accepts valid

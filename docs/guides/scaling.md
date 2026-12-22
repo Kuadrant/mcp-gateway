@@ -70,7 +70,7 @@ kubectl rollout status deployment/mcp-gateway -n mcp-system
 
 Envoy load-balances requests across the replicas. There is no cross-replica state to share, so no shared session store and no `CACHE_CONNECTION_STRING` are required.
 
-> **Note:** A new replica reports ready once it has made its first connection attempt to every enabled backend, whether or not the attempt succeeded. Disabled servers are not waited for. After that the replica stays ready: a backend that is unreachable, at startup or later, only leaves its own tools out of `tools/list`, and never takes the replica out of service. A replica can therefore be ready without serving every expected tool. Check the broker `/status` endpoint to see which backends a replica has connected to.
+> **Note:** A new replica reports ready after the broker successfully loads, validates, and applies its initial configuration, including a configuration with no servers. Readiness does not wait for upstream connection attempts. Later server additions, removals, and connection failures do not change readiness. A replica can therefore be ready without serving every expected tool. Check the broker `/status` endpoint for backend connectivity and `tools/list` for available tools.
 
 ## Scaling a 2025-11-25 or mixed gateway (Redis required)
 

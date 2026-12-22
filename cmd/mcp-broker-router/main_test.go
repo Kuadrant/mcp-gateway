@@ -5,13 +5,19 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/Kuadrant/mcp-gateway/internal/broker"
 	"github.com/Kuadrant/mcp-gateway/internal/config"
 	extProcV3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -152,6 +158,66 @@ func TestApplyConfigSnapshot(t *testing.T) {
 			t.Fatal("global guardrails must stay nil when reload aborts")
 		}
 	})
+}
+
+func TestReadinessConfigLifecycle(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		config string
+	}{
+		{name: "missing config"},
+		{name: "malformed config", config: "servers: ["},
+		{
+			name:   "invalid config",
+			config: "gatewayCACertPEM: not a certificate\nglobalGuardrails:\n  url: http://127.0.0.1:1\n  model: test-model\n",
+		},
+		{
+			name:   "config application failure",
+			config: "gatewayCACertPEM: not a certificate\nglobalGuardrails:\n  url: https://guardrails.example.com\n  model: test-model\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+			a := &app{
+				mcpConfig: &config.MCPServersConfig{},
+				mcpBroker: broker.NewBroker(logger),
+				logger:    logger,
+			}
+			t.Cleanup(func() { require.NoError(t, a.mcpBroker.Shutdown(context.Background())) })
+			a.mcpConfig.RegisterObserver(a.mcpBroker)
+			a.setUpHTTPServer()
+			a.brokerCfg.configFile = filepath.Join(t.TempDir(), "config.yaml")
+			writeConfig := func(contents string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(a.brokerCfg.configFile, []byte(contents), 0o600))
+			}
+			readiness := func() int {
+				w := httptest.NewRecorder()
+				a.brokerServer.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+				return w.Code
+			}
+			if tt.config != "" {
+				writeConfig(tt.config)
+			}
+			require.Error(t, a.reloadConfig(t.Context()))
+			require.Equal(t, http.StatusServiceUnavailable, readiness(), "failed initial config must not make the broker ready")
+
+			writeConfig("servers: []\n")
+			require.NoError(t, a.reloadConfig(t.Context()))
+			require.Equal(t, http.StatusServiceUnavailable, readiness(), "loading config is not enough before the broker applies it")
+
+			a.mcpConfig.Notify(t.Context())
+			require.Eventually(t, func() bool {
+				return readiness() == http.StatusOK
+			}, 5*time.Second, 10*time.Millisecond, "an applied empty config must make the broker ready")
+
+			writeConfig("servers: [")
+			require.Error(t, a.reloadConfig(t.Context()))
+			require.Equal(t, http.StatusOK, readiness(), "a rejected reload must retain readiness and the previous config")
+		})
+	}
 }
 
 type bodySizeProcessor struct {
