@@ -2325,6 +2325,29 @@ func TestMCPManager_manage_StatelessListToolsFailures(t *testing.T) {
 	}
 }
 
+// a stateful upstream answered a real ping, so a tools/list that gets no
+// answer must not count towards dropping its tools.
+func TestMCPManager_manage_StatefulListToolsFailuresKeepTools(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	ctx := context.Background()
+	mock := newMockMCP("test-server", "test_")
+	mock.tools = []mcp.Tool{validTool("tool1")}
+	gateway := newMockToolsAdderDeleter()
+	manager, err := NewUpstreamMCPManager(mock, gateway, newMockPromptsAdderDeleter(), logger, 0, InvalidToolPolicyFilterOut)
+	require.NoError(t, err)
+	require.False(t, mock.UsesStatelessProtocol())
+
+	manager.manage(ctx, eventTypeTimer)
+	require.Len(t, gateway.tools, 1)
+
+	mock.listToolsErr = fmt.Errorf(`calling "tools/list": sending "tools/list": %w: %w`, &jsonrpc.Error{Code: -32005, Message: "rejected by transport"}, io.EOF)
+	for range maxConsecutiveFailures + 2 {
+		manager.manage(ctx, eventTypeTimer)
+	}
+	assert.Len(t, gateway.tools, 1)
+	assert.Zero(t, manager.consecutiveFailures)
+}
+
 // a pass driven by a prompt notification does not list tools, and the ping
 // of a stateless upstream checks nothing, so it must not clear the failures
 // counted by unanswered tools/list calls.

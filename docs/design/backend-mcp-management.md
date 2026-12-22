@@ -114,7 +114,7 @@ The MCPManager implements exponential backoff retry for:
 - Ping (health check) failures
 - Discovery failures
 
-On connection or ping failure, or a `tools/list` that gets no answer, the manager keeps serving its cached tools and prompts, dropping them only after three consecutive failed checks (`maxConsecutiveFailures`), avoiding client-visible tool churn on transient blips. For a stateless upstream the ping is a no-op, so the `tools/list` is its only health check. A JSON-RPC error answered by the upstream does not count, since the upstream is up. Retries are handled in background routines to avoid blocking the main broker operations.
+On connection or ping failure, the manager keeps serving its cached tools and prompts, dropping them only after three consecutive failed checks (`maxConsecutiveFailures`), avoiding client-visible tool churn on transient blips. For a stateless upstream the ping is a no-op, so a `tools/list` that gets no answer counts as a failed check: it is that upstream's only health check. A JSON-RPC error answered by the upstream does not count, since the upstream is up. For a stateful upstream a successful ping already proves it is up, so a failed `tools/list` is only logged. Retries are handled in background routines to avoid blocking the main broker operations.
 
 ### Status and Health
 
