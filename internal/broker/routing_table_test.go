@@ -126,7 +126,7 @@ func TestBuildRoutingTable_ResourcePrefixSameSeparatorMatchesBroker(t *testing.T
 	}
 
 	// map order changes between runs, so build the table several times
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		route, ok := b.buildRoutingTable().LookupResourcePrefix("gh_entry.html")
 		if assert.True(t, ok) {
 			assert.Equal(t, server.Name, route.Name)

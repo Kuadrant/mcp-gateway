@@ -64,7 +64,8 @@ func (b *TableBuilder) AddPrefix(prefix string, route *ServerRoute) *TableBuilde
 // authority segment back to its owning server.
 func (b *TableBuilder) AddResourcePrefix(prefix string, route *ServerRoute) *TableBuilder {
 	key := EnsureSeparator(prefix)
-	if existing, ok := b.resourcePrefixes[key]; ok && len(existing.Prefix) > len(prefix) {
+	// prefixes like "gh" and "gh_" share a key; keep the longer one, as the broker does
+	if existing, ok := b.resourcePrefixes[key]; ok && len(existing.Prefix) > len(route.Prefix) {
 		return b
 	}
 	b.resourcePrefixes[key] = route
