@@ -254,11 +254,22 @@ var _ = Describe("CA Cert Bundle", Ordered, Serial, func() {
 			WithSectionName(tlsListenerName).
 			Build()
 		testResources = append(testResources, registration.GetObjects()...)
-		registration.Register(ctx)
+		registeredServer := registration.Register(ctx)
+
+		By("Verifying broker /status reports a certificate verification error")
+		// proves the TLS handshake is why the tools are absent, not dns or deployment issues
+		serverName := registeredServer.Namespace + "/" + registeredServer.Name
+		Eventually(func(g Gomega) {
+			status, _, err := GetBrokerStatus(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(status.Servers).To(ContainElement(SatisfyAll(
+				HaveField("Name", serverName),
+				HaveField("Ready", false),
+				HaveField("Message", ContainSubstring("x509")),
+			)))
+		}, TestTimeoutConfigSync, TestRetryInterval).Should(Succeed())
 
 		By("Verifying tools are absent (TLS handshake fails)")
-		// weak assertion: only proves tools don't appear, not why.
-		// stronger: hit broker /status and assert x509 error in Message field.
 		Consistently(func(g Gomega) {
 			toolsList, err := mcpGatewayClient.ListTools(ctx, &mcp.ListToolsParams{})
 			if err != nil {
