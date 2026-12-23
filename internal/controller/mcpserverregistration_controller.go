@@ -194,6 +194,11 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 	// get the HTTPRoute and gateway(s) this MCPServerRegistration targets
 	targetRoute, err := r.getTargetHTTPRoute(ctx, mcpsr)
 	if err != nil {
+		if apierrors.IsNotFound(err) && !hasUnpublishedSpecChange(mcpsr) {
+			if err := r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr)); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, err.Error()); err != nil {
 			if apierrors.IsConflict(err) {
 				// don't log these as they are just noise
@@ -248,6 +253,9 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 
 	// wait for a Gateway to accept the route
 	if len(validGateways) == 0 {
+		if err := r.withdrawPublishedConfig(ctx, mcpsr); err != nil {
+			return ctrl.Result{}, err
+		}
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, "no valid gateways for httproute"); err != nil {
 			if apierrors.IsConflict(err) {
 				// don't log these as they are just noise
@@ -308,6 +316,9 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 	}
 
 	if len(validNamespaces) == 0 {
+		if err := r.withdrawPublishedConfig(ctx, mcpsr); err != nil {
+			return ctrl.Result{}, err
+		}
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonNotReady, "no matching mcpgatewayextensions for attached listener"); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
@@ -317,6 +328,11 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		return pollRoute, nil
 	}
 	if err := r.checkPrefixConflict(ctx, mcpsr, validNamespaces); err != nil {
+		if errors.Is(err, errPrefixConflict) {
+			if err := r.withdrawPublishedConfig(ctx, mcpsr); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if err := r.setNotReady(ctx, mcpsr, conditionReasonPrefixConflict, err.Error()); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
@@ -362,9 +378,10 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		}
 	}
 
+	pruneErr := r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr), validNamespaces...)
 	if hasUnpublishedSpecChange(mcpsr) {
-		if err := r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr), validNamespaces...); err != nil {
-			return ctrl.Result{}, err
+		if pruneErr != nil {
+			return ctrl.Result{}, pruneErr
 		}
 		if err := r.releaseUnusedHTTPRoutes(ctx, mcpsr.Namespace); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to release unused HTTPRoutes: %w", err)
@@ -394,6 +411,9 @@ func (r *MCPReconciler) Reconcile(ctx context.Context, req reconcile.Request) (r
 		}
 		return ctrl.Result{}, fmt.Errorf("reconcile failed: HTTPRoute status update failed %w", err)
 	}
+	if pruneErr != nil {
+		return ctrl.Result{}, pruneErr
+	}
 
 	return pollRoute, nil
 }
@@ -405,6 +425,13 @@ func mcpServerName(mcp *mcpv1.MCPServerRegistration) string {
 		mcp.Namespace,
 		mcp.Name,
 	)
+}
+
+func (r *MCPReconciler) withdrawPublishedConfig(ctx context.Context, mcpsr *mcpv1.MCPServerRegistration) error {
+	if !holdsHTTPRoute(mcpsr) || hasUnpublishedSpecChange(mcpsr) {
+		return nil
+	}
+	return r.ConfigReaderWriter.RemoveMCPServer(ctx, mcpServerName(mcpsr))
 }
 
 func hasUnpublishedSpecChange(mcpsr *mcpv1.MCPServerRegistration) bool {
@@ -628,6 +655,8 @@ func (r *MCPReconciler) resolveValidNamespaces(ctx context.Context, mcpsr *mcpv1
 	return validNamespaces
 }
 
+var errPrefixConflict = errors.New("conflict")
+
 // checkPrefixConflict checks whether mcpsr's prefix exactly duplicates another active
 // MCPServerRegistration's prefix within any MCPGatewayExtension namespace mcpsr's own
 // config would be written into (validNamespaces). Two registrations whose configs never
@@ -672,8 +701,8 @@ func (r *MCPReconciler) checkPrefixConflict(ctx context.Context, mcpsr *mcpv1.MC
 
 		oldest := findOldestMCPServerRegistration([]mcpv1.MCPServerRegistration{*mcpsr, *sibling})
 		if oldest.GetUID() != mcpsr.GetUID() {
-			return fmt.Errorf("conflict: prefix %q is already used by MCPServerRegistration %s/%s in the same MCPGatewayExtension",
-				mcpsr.Spec.Prefix, sibling.Namespace, sibling.Name)
+			return fmt.Errorf("%w: prefix %q is already used by MCPServerRegistration %s/%s in the same MCPGatewayExtension",
+				errPrefixConflict, mcpsr.Spec.Prefix, sibling.Namespace, sibling.Name)
 		}
 	}
 

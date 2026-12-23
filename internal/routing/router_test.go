@@ -1620,6 +1620,7 @@ func TestInitializeMCPServerSession_UpstreamErrorPropagation(t *testing.T) {
 		name           string
 		initErr        error
 		wantStatusCode int
+		wantBody       string
 	}{
 		{
 			name:           "upstream 403 propagated to client",
@@ -1635,6 +1636,12 @@ func TestInitializeMCPServerSession_UpstreamErrorPropagation(t *testing.T) {
 			name:           "upstream 400 propagated to client",
 			initErr:        fmt.Errorf("failed to create client: %w", &transport.HTTPStatusError{Code: 400, Body: "Bad Request"}),
 			wantStatusCode: 400,
+		},
+		{
+			name:           "upstream 404 answered with a tool error, session kept",
+			initErr:        fmt.Errorf("failed to create client: %w", &transport.HTTPStatusError{Code: 404, Body: "Not Found"}),
+			wantStatusCode: 200,
+			wantBody:       `"isError":true`,
 		},
 		{
 			name:           "upstream 502 wrapped as 500",
@@ -1697,7 +1704,12 @@ func TestInitializeMCPServerSession_UpstreamErrorPropagation(t *testing.T) {
 			decision := router.RouteRequest(context.Background(), &Request{Parsed: req})
 			require.NotNil(t, decision.Error, "decision must carry an error when init fails")
 			require.Equal(t, tc.wantStatusCode, decision.Error.StatusCode,
-				"4xx should propagate, 5xx and non-HTTP errors should become 500")
+				"4xx other than 404 should propagate, 5xx and non-HTTP errors should become 500")
+			if tc.wantBody != "" {
+				require.Contains(t, decision.Error.JSONRPCErr, tc.wantBody)
+				require.Contains(t, decision.Error.JSONRPCErr, `"id":0`)
+				require.Equal(t, validToken, decision.SetHeaders[SessionHeader], "gateway session must be kept")
+			}
 		})
 	}
 }
@@ -2799,4 +2811,21 @@ func TestRouter202511_StatelessOnlyPromptRejected(t *testing.T) {
 	require.Equal(t, 200, decision.Error.StatusCode)
 	require.Contains(t, decision.Error.JSONRPCErr, "-32602")
 	require.Contains(t, decision.Error.JSONRPCErr, "Prompt not found")
+}
+
+func TestBackendUnavailableDecision(t *testing.T) {
+	for method, want := range map[string]string{
+		MethodToolCall:     `"isError":true`,
+		MethodPromptGet:    `"error":{"code":-32000`,
+		MethodResourceRead: `"error":{"code":-32000`,
+	} {
+		t.Run(method, func(t *testing.T) {
+			req := &MCPRequest{ID: ptr.To(7), JSONRPC: "2.0", Method: method, Headers: map[string]string{"mcp-session-id": "gw-session"}}
+			d := backendUnavailableDecision(req)
+			require.Equal(t, 200, d.Error.StatusCode)
+			require.Contains(t, d.Error.JSONRPCErr, want)
+			require.Contains(t, d.Error.JSONRPCErr, `"id":7`)
+			require.Equal(t, "gw-session", d.SetHeaders[SessionHeader])
+		})
+	}
 }

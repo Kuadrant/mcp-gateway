@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -402,6 +403,11 @@ func (r *Router202511) routeToUpstream(ctx context.Context, span trace.Span, mcp
 		if err != nil {
 			var routerErr *RouterError
 			if errors.As(err, &routerErr) {
+				if routerErr.Code() == http.StatusNotFound {
+					mcpotel.SpanError(span, err, "backend not routable")
+					span.SetAttributes(attribute.String("error.type", "backend_not_routable"))
+					return backendUnavailableDecision(mcpReq)
+				}
 				return &Decision{Error: &Error{StatusCode: int(routerErr.Code()), Message: routerErr.Error()}}
 			}
 			return &Decision{Error: &Error{StatusCode: 500, Message: "internal error"}}
@@ -744,6 +750,19 @@ func (r *Router202511) resolveUpstreamToken(ctx context.Context, mcpReq *MCPRequ
 	idBytes, _ := json.Marshal(mcpReq.ID)
 	r.Logger.DebugContext(ctx, "elicitation required", "elicitationID", elicitationID)
 	return &ElicitationInfo{RequestID: string(idBytes), ElicitationID: elicitationID}, nil
+}
+
+const backendUnavailableMessage = "MCP error -32000: MCP server is not reachable through the gateway"
+
+func backendUnavailableDecision(mcpReq *MCPRequest) *Decision {
+	body := BuildSSEJSONRPCError(mcpReq.ID, backendUnavailableMessage)
+	if mcpReq.Method == MethodToolCall {
+		body = BuildSSEToolError(mcpReq.ID, backendUnavailableMessage)
+	}
+	return &Decision{
+		Error:      &Error{StatusCode: http.StatusOK, JSONRPCErr: body},
+		SetHeaders: map[string]string{SessionHeader: mcpReq.GetSessionID()},
+	}
 }
 
 // routeToMCPServer converts a ServerRoute to a config.MCPServer for
