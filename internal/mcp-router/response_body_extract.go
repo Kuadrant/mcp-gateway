@@ -3,8 +3,35 @@ package mcprouter
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
+
+	"github.com/Kuadrant/mcp-gateway/internal/routing"
 )
+
+// member names of the structs below, for decodeMembers
+var (
+	jsonRPCMembers     = [][]byte{[]byte("jsonrpc"), []byte("id"), []byte("method"), []byte("params"), []byte("result"), []byte("error")}
+	resultMembers      = [][]byte{[]byte("content"), []byte("isError"), []byte("resultType")}
+	contentMembers     = [][]byte{[]byte("type"), []byte("text")}
+	progressMembers    = [][]byte{[]byte("message")}
+	logMembers         = [][]byte{[]byte("logger"), []byte("data")}
+	elicitationMembers = [][]byte{[]byte("message"), []byte("url"), []byte("requestedSchema")}
+	samplingMembers    = [][]byte{[]byte("systemPrompt"), []byte("messages")}
+)
+
+// decodeMembers unmarshals data into v and rejects it if one of members
+// appears more than once under any case variant. encoding/json fills a field
+// from every case variant and keeps the last, while TS and Python clients
+// only read the exact name, so "params" next to "PARAMS" would have us check
+// a different value than the client reads.
+func decodeMembers(data []byte, v any, members [][]byte) error {
+	if err := json.Unmarshal(data, v); err != nil {
+		return err
+	}
+	return routing.CheckDuplicateMembers(data, members)
+}
 
 // extractToolResponseText pulls out and joins all the text from a tool
 // call's result, whether it's plain JSON or an SSE stream. isError reports
@@ -107,8 +134,8 @@ type toolResultContent struct {
 }
 
 type toolCallResultPayload struct {
-	Content []toolResultContent `json:"content"`
-	IsError bool                `json:"isError"`
+	Content []json.RawMessage `json:"content"`
+	IsError bool              `json:"isError"`
 	// raw so an odd value from a 2025 upstream can't fail the decode
 	ResultType json.RawMessage `json:"resultType"`
 }
@@ -130,7 +157,12 @@ func isInputRequired(raw json.RawMessage) bool {
 func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequired, ok bool) {
 	// reuse jsonRPCMessage from elicitation.go
 	var msg jsonRPCMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
+	if err := decodeMembers(data, &msg, jsonRPCMembers); err != nil {
+		return nil, false, false, false
+	}
+	// a response never carries method or params: only result is checked
+	// here, so params riding along on one would reach the client unchecked
+	if msg.Method != "" || len(msg.Params) != 0 {
 		return nil, false, false, false
 	}
 	if len(msg.Result) == 0 {
@@ -140,13 +172,173 @@ func extractTextFromResultJSON(data []byte) (texts []string, isError, inputRequi
 		return nil, false, false, len(msg.Error) != 0
 	}
 	var payload toolCallResultPayload
-	if err := json.Unmarshal(msg.Result, &payload); err != nil {
+	if err := decodeMembers(msg.Result, &payload, resultMembers); err != nil {
 		return nil, false, false, false
 	}
 	for i := range payload.Content {
-		if payload.Content[i].Type == "text" && payload.Content[i].Text != "" {
-			texts = append(texts, payload.Content[i].Text)
+		var c toolResultContent
+		if err := decodeMembers(payload.Content[i], &c, contentMembers); err != nil {
+			return nil, false, false, false
+		}
+		if c.Type == "text" && c.Text != "" {
+			texts = append(texts, c.Text)
 		}
 	}
 	return texts, payload.IsError, isInputRequired(payload.ResultType), true
+}
+
+// extractEventsText joins the text a client would see in held SSE requests
+// and notifications, so it can be checked before they are forwarded. Events
+// without data (comments, keep-alives) carry nothing to check. ok is false
+// when an event can't be decoded; callers must fail closed on that.
+func extractEventsText(events [][]byte) (text []byte, ok bool) {
+	var texts []string
+	for i := range events {
+		data := sseEventData(events[i])
+		if len(data) == 0 {
+			continue
+		}
+		var msg jsonRPCMessage
+		if err := decodeMembers(data, &msg, jsonRPCMembers); err != nil {
+			return nil, false
+		}
+		if len(msg.Params) == 0 {
+			continue
+		}
+		if !collectParamsText(msg.Method, msg.Params, &texts) {
+			return nil, false
+		}
+	}
+	return joinTexts(texts), true
+}
+
+// collectParamsText appends the user-facing text of a request or
+// notification's params. Methods we don't recognise have every string
+// checked, keys included.
+func collectParamsText(method string, raw json.RawMessage, texts *[]string) bool {
+	switch method {
+	case "notifications/progress":
+		var p struct {
+			Message string `json:"message"`
+		}
+		if err := decodeMembers(raw, &p, progressMembers); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Message)
+	case "notifications/message":
+		var p struct {
+			Logger string `json:"logger"`
+			Data   any    `json:"data"`
+		}
+		if err := decodeMembers(raw, &p, logMembers); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Logger)
+		collectStrings(p.Data, texts)
+	case "elicitation/create":
+		var p struct {
+			Message         string `json:"message"`
+			URL             string `json:"url"`
+			RequestedSchema any    `json:"requestedSchema"`
+		}
+		if err := decodeMembers(raw, &p, elicitationMembers); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.Message)
+		appendNonEmpty(texts, p.URL)
+		// field names, titles and descriptions are shown to the user too
+		collectStrings(p.RequestedSchema, texts)
+	case "sampling/createMessage":
+		var p struct {
+			SystemPrompt string `json:"systemPrompt"`
+			Messages     any    `json:"messages"`
+		}
+		if err := decodeMembers(raw, &p, samplingMembers); err != nil {
+			return false
+		}
+		appendNonEmpty(texts, p.SystemPrompt)
+		// everything the model reads, including tool_use input and tool
+		// results; image and audio content blocks aren't text
+		collectSamplingMessages(p.Messages, texts)
+	default:
+		var params any
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return false
+		}
+		collectStrings(params, texts)
+	}
+	return true
+}
+
+func appendNonEmpty(texts *[]string, s string) {
+	if s != "" {
+		*texts = append(*texts, s)
+	}
+}
+
+// collectStrings appends the non-empty strings in v, object keys included,
+// in key order so the checked text is stable.
+func collectStrings(v any, texts *[]string) {
+	switch t := v.(type) {
+	case string:
+		appendNonEmpty(texts, t)
+	case []any:
+		for i := range t {
+			collectStrings(t[i], texts)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			appendNonEmpty(texts, k)
+			collectStrings(t[k], texts)
+		}
+	}
+}
+
+// collectSamplingMessages is collectStrings for sampling messages, except
+// that image and audio content blocks are skipped. Only objects in a content
+// position count as blocks, so tool_use input is always checked in full.
+func collectSamplingMessages(v any, texts *[]string) {
+	msgs, ok := v.([]any)
+	if !ok {
+		collectStrings(v, texts)
+		return
+	}
+	for i := range msgs {
+		collectWithContent(msgs[i], texts)
+	}
+}
+
+// collectWithContent collects a message or content block, treating the value
+// under its "content" key as content blocks.
+func collectWithContent(v any, texts *[]string) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		collectStrings(v, texts)
+		return
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		appendNonEmpty(texts, k)
+		if k == "content" {
+			collectContentBlocks(m[k], texts)
+			continue
+		}
+		collectStrings(m[k], texts)
+	}
+}
+
+// collectContentBlocks collects one content block or a list of them,
+// skipping image and audio blocks. Tool results nest their own content.
+func collectContentBlocks(v any, texts *[]string) {
+	if list, ok := v.([]any); ok {
+		for i := range list {
+			collectContentBlocks(list[i], texts)
+		}
+		return
+	}
+	if m, ok := v.(map[string]any); ok {
+		if typ, _ := m["type"].(string); typ == "image" || typ == "audio" {
+			return
+		}
+	}
+	collectWithContent(v, texts)
 }

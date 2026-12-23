@@ -198,6 +198,14 @@ func CheckToolResponseGuardrails(ctx context.Context, cfg *config.MCPServersConf
 	return gc.checkToolCallResponse(ctx, toolName, textContent, requestID, buildToolError, buildToolResult)
 }
 
+// BlockedOnRedact returns a result builder that reports a redaction as a
+// block, for content that can't be replaced with the redacted text.
+func BlockedOnRedact(buildToolError func(any, string) string) func(any, string) string {
+	return func(requestID any, _ string) string {
+		return buildToolError(requestID, guardrailsBlockedMessage)
+	}
+}
+
 // GuardrailsExtractionFailed builds the client-visible error body for a
 // tool response guardrails could not reliably parse. Callers must use this
 // instead of skipping the check, so a malformed or adversarial upstream

@@ -227,12 +227,15 @@ See [streamed body processing](../router-2026-07-28/streamed-body-processing.md)
 
 > **Note:** SSE is [deprecated as of `2026-07-28`](https://blog.modelcontextprotocol.io/posts/2026-07-28/#deprecations) with a year-long offramp.
 
-Per-event processing reuses the `sseRewriter` pattern from `internal/mcp-router/elicitation.go`:
+Events are held until the tool result arrives, so nothing reaches the client unchecked:
 
-1. Extract `content[].text`, send to guardrails
-2. On pass: release event
-3. On block: error, close stream
-4. Event exceeds `maxBodyBytes`: 413
+1. Notifications (progress, logs) are held. Their client-facing text is extracted: progress `message`, log `logger` and `data`, and every string (keys included) for methods the router doesn't recognise
+2. Server-to-client requests (`elicitation/create`, `sampling/createMessage`, or any event with a `method` and an `id`) are checked together with everything held before them and then released at once, because the upstream waits on the client's answer and holding them would deadlock the call. Elicitation checks `message`, `url` and `requestedSchema`; sampling checks `systemPrompt` and every string in `messages` except image and audio content
+3. The result: held events are checked, then the result's `content[].text`. On pass, all are released in order
+4. On block or redact of a held event: the call ends with a tool error and nothing after it is forwarded (a request or notification can't be rewritten in place)
+5. Held bytes exceed `maxBodyBytes`: the call ends with a tool error (the response headers have already been sent, so the status can't change)
+
+Events made only of comment lines (keep-alives) are forwarded straight away so a long call isn't cut by an idle timeout. Any other event is held, including one with fields but no data. An event with a lone CR, a BOM at the start of a line, or a line starting with whitespace fails closed with a tool error, because clients don't all read those the same way. The same goes for a message, SSE or JSON, that repeats a member the check reads under another case, such as `params` and `PARAMS`: Go fills the field from either spelling, while clients read only the exact name. A response that also carries `method` or `params` fails closed too, since only its `result` is checked.
 
 #### JSON responses (`application/json`)
 
@@ -252,21 +255,29 @@ sequenceDiagram
     Envoy->>Backend: tools/call (after request guardrails pass)
 
     alt SSE response
-        Backend-->>Envoy: SSE event 1
+        Backend-->>Envoy: notification (progress, log)
         Envoy->>Router: ResponseBody chunk(s)
-        Router->>Router: accumulate until event boundary
-        Router->>Guardrails: POST /v1/checks
-        Guardrails-->>Router: pass
-        Router-->>Envoy: release event 1
-        Envoy-->>Client: SSE event 1
+        Router->>Router: hold
 
-        Backend-->>Envoy: SSE event 2
+        opt server-to-client request (elicitation, sampling)
+            Backend-->>Envoy: request
+            Envoy->>Router: ResponseBody chunk(s)
+            Router->>Guardrails: POST /v1/checks (held events + request)
+            Guardrails-->>Router: pass
+            Router-->>Envoy: release held events + request
+            Envoy-->>Client: SSE events
+        end
+
+        Backend-->>Envoy: tool result
         Envoy->>Router: ResponseBody chunk(s)
-        Router->>Router: accumulate until event boundary
-        Router->>Guardrails: POST /v1/checks
-        Guardrails-->>Router: blocked
-        Router-->>Envoy: error response
-        Envoy-->>Client: error (stream closed)
+        Router->>Guardrails: POST /v1/checks (held events, then result)
+        alt all pass
+            Router-->>Envoy: release held events + result
+            Envoy-->>Client: SSE events
+        else blocked
+            Router-->>Envoy: tool error, nothing else forwarded
+            Envoy-->>Client: tool error (stream closed)
+        end
 
     else JSON response
         Backend-->>Envoy: response body
@@ -291,7 +302,7 @@ sequenceDiagram
 | `status: "passed"` | Release original body to client |
 | `status: "modified"` | Forward modified content to client, log status at `Debug` level. Body logging is NeMo's responsibility |
 | `status: "blocked"` | Error response, discard buffer, close stream |
-| Exceeds `maxBodyBytes` | 413. `failMode` does not apply |
+| Exceeds `maxBodyBytes` | Tool error (`isError` result); the headers are already sent, so not a 413. `failMode` does not apply |
 | Non-2xx / timeout | Apply `failMode`: deny → error, allow → release |
 
 ### Translation Mapping (NeMo)
@@ -426,7 +437,7 @@ Span attributes on `mcp-router.tool-call`:
 
 ## Performance Impact
 
-Hot path — see `docs/design/performance.md`. Synchronous HTTP round-trip per check. 3s guardrails budget within 10s `message_timeout`. Response-side: per-event for SSE, full-body for JSON. Bodies exceeding `maxBodyBytes` → 413 regardless of `failMode`.
+Hot path — see `docs/design/performance.md`. Synchronous HTTP round-trip per check. 3s guardrails budget within 10s `message_timeout`. Response-side: SSE events are held until the result or a server-to-client request; JSON is held in full. Requests exceeding `maxBodyBytes` → 413, responses → tool error, regardless of `failMode`.
 
 ## Security Considerations
 

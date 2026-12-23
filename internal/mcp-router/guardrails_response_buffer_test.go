@@ -11,9 +11,9 @@ import (
 )
 
 func TestGuardrailsResponseBuffer_SSE_ElicitationForwardedBeforeResult(t *testing.T) {
-	// the elicitation/create event must be forwarded as soon as it is
-	// received - it must not wait on the tool result, which itself may be
-	// waiting on the client's answer to this very elicitation.
+	// the elicitation/create event must be forwarded once checked - it must
+	// not wait on the tool result, which itself may be waiting on the
+	// client's answer to this very elicitation.
 	var checked [][]byte
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
 		checked = append(checked, body)
@@ -23,7 +23,7 @@ func TestGuardrailsResponseBuffer_SSE_ElicitationForwardedBeforeResult(t *testin
 	elicitEvent := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"elicitation/create\",\"params\":{}}\n\n")
 	out := buf.Process(context.Background(), elicitEvent)
 	require.Equal(t, string(elicitEvent), string(out), "elicitation event must forward immediately, unwithheld")
-	require.Empty(t, checked, "the elicitation event itself must not be sent to the guardrails checker")
+	require.Empty(t, checked, "the elicitation event goes to the event check, not the result check")
 
 	resultEvent := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n")
 	out = buf.Process(context.Background(), resultEvent)
@@ -221,6 +221,31 @@ func TestGuardrailsResponseBuffer_SSE_FlushTruncatedTrailerStillChecked(t *testi
 	require.Equal(t, 1, checked)
 }
 
+func TestGuardrailsResponseBuffer_SSE_UndecodableEventChecked(t *testing.T) {
+	// a complete event whose data isn't JSON-RPC can't be told apart from the
+	// result, so it must go through the check (which fails closed), not around it.
+	var checked [][]byte
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, body []byte) []byte {
+		checked = append(checked, body)
+		return []byte("replaced")
+	})
+
+	// events with no data (keep-alive comments, bare ids) are not responses
+	keepAlive := []byte(": ping\n\n")
+	require.Equal(t, string(keepAlive), string(buf.Process(context.Background(), keepAlive)))
+	require.Empty(t, checked)
+
+	undecodable := []byte("event: message\ndata: secret data\n\n")
+	require.Equal(t, "replaced", string(buf.Process(context.Background(), undecodable)))
+	require.Len(t, checked, 1)
+	require.Equal(t, string(undecodable), string(checked[0]))
+
+	// done: the result that follows is dropped, not forwarded unchecked
+	result := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n")
+	require.Empty(t, buf.Process(context.Background(), result))
+	require.Empty(t, buf.Flush(context.Background()))
+}
+
 func TestGuardrailsResponseBuffer_JSON_WithheldUntilFlush(t *testing.T) {
 	var checked int
 	buf := newGuardrailsResponseBuffer(false, 1, func(_ context.Context, _ []byte) []byte {
@@ -274,7 +299,7 @@ func TestGuardrailsResponseBuffer_JSON_FlushIsIdempotent(t *testing.T) {
 func TestGuardrailsResponseBuffer_SSE_MultipleSpacesAfterDataPrefixStillChecked(t *testing.T) {
 	// per the SSE spec, only a single leading space after "data:" is
 	// stripped, so "data:  {...}" (two spaces) legitimately leaves one
-	// space before '{'. isTerminalResult must not reject this on a raw
+	// space before '{'. classifyEvent must not reject this on a raw
 	// first-byte check - json.Unmarshal tolerates the leading whitespace.
 	var checked int
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
@@ -341,38 +366,95 @@ func TestGuardrailsResponseBuffer_OverLimitAcrossMultipleChunks(t *testing.T) {
 	require.True(t, buf.done)
 }
 
-func TestGuardrailsResponseBuffer_SSE_LimitAppliesPerEventNotPerChunk(t *testing.T) {
-	// Envoy may coalesce several events into one chunk; two events each
-	// under the limit must pass even when the chunk as a whole exceeds it.
+func TestGuardrailsResponseBuffer_SSE_LimitCoversHeldEvents(t *testing.T) {
+	// held notifications count toward the limit, so an upstream can't grow
+	// the buffer by streaming many events that are each under it.
 	progress := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
 	result := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
 	limit := max(len(progress), len(result))
 	require.Greater(t, len(progress)+len(result), limit)
 
 	var checked int
+	oversized := []byte("oversized")
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
 		checked++
 		return nil
-	}).withLimit(limit, []byte("oversized"))
+	}).withLimit(limit, oversized)
 
-	out := buf.Process(context.Background(), []byte(progress+result))
-	require.Equal(t, progress+result, string(out))
-	require.Equal(t, 1, checked)
+	require.Empty(t, buf.Process(context.Background(), []byte(progress)))
+	out := buf.Process(context.Background(), []byte(result))
+	require.Equal(t, string(oversized), string(out), "held progress plus the result exceed the limit")
+	require.Zero(t, checked)
+	require.True(t, buf.done)
 }
 
-func TestGuardrailsResponseBuffer_SSE_PartialLineCountsTowardEventLimit(t *testing.T) {
-	// a complete event forwarded earlier in the chunk must not count, but
-	// the open event's partial line must.
-	progress := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
-	oversized := []byte("oversized")
+func TestGuardrailsResponseBuffer_SSE_ReleasedEventsDontCountTowardLimit(t *testing.T) {
+	// once a request has been checked and forwarded it no longer counts, but
+	// the open event's partial line does.
+	request := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"elicitation/create\",\"params\":{}}\n\n"
+	result := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
+	limit := max(len(request), len(result))
+	require.Greater(t, len(request)+len(result), limit)
+
 	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
 		return nil
-	}).withLimit(len(progress), oversized)
+	}).withLimit(limit, []byte("oversized"))
+	out := buf.Process(context.Background(), []byte(request+result))
+	require.Equal(t, request+result, string(out))
 
-	partial := "data: " + string(bytes.Repeat([]byte{'x'}, len(progress)))
-	out := buf.Process(context.Background(), []byte(progress+partial))
-	require.Equal(t, progress+string(oversized), string(out))
+	buf = newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		return nil
+	}).withLimit(len(request), []byte("oversized"))
+	partial := "data: " + string(bytes.Repeat([]byte{'x'}, len(request)))
+	out = buf.Process(context.Background(), []byte(request+partial))
+	require.Equal(t, request+"oversized", string(out))
 	require.True(t, buf.done)
+}
+
+func TestGuardrailsResponseBuffer_SSE_FlushChecksHeldEvents(t *testing.T) {
+	progress := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"message\":\"hi\"}}\n\n")
+	allow := func(_ context.Context, _ []byte) []byte { return nil }
+
+	// the stream ends without a result: held events are checked, then released
+	var checked [][][]byte
+	buf := newGuardrailsResponseBuffer(true, 1, allow).withEventCheck(func(_ context.Context, events [][]byte) []byte {
+		checked = append(checked, events)
+		return nil
+	})
+	require.Empty(t, buf.Process(context.Background(), progress))
+	require.Equal(t, string(progress), string(buf.Flush(context.Background())))
+	require.Len(t, checked, 1)
+	require.Empty(t, buf.Flush(context.Background()), "flush is idempotent")
+
+	// a blocked held event replaces everything, including an unterminated trailer
+	var resultChecked bool
+	buf = newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		resultChecked = true
+		return nil
+	}).withEventCheck(func(_ context.Context, _ [][]byte) []byte {
+		return []byte("blocked")
+	})
+	require.Empty(t, buf.Process(context.Background(), progress))
+	require.Empty(t, buf.Process(context.Background(), []byte("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")))
+	require.Equal(t, "blocked", string(buf.Flush(context.Background())))
+	require.False(t, resultChecked, "nothing after a blocked event is checked or forwarded")
+}
+
+func TestGuardrailsResponseBuffer_SSE_HeldEventsCheckedTogether(t *testing.T) {
+	// everything held before a request is checked in one call, in order
+	progress := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n")
+	request := []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"sampling/createMessage\",\"params\":{}}\n\n")
+	var checked [][][]byte
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+		return nil
+	}).withEventCheck(func(_ context.Context, events [][]byte) []byte {
+		checked = append(checked, events)
+		return nil
+	})
+	out := buf.Process(context.Background(), append(append([]byte{}, progress...), request...))
+	require.Equal(t, string(progress)+string(request), string(out))
+	require.Len(t, checked, 1)
+	require.Equal(t, [][]byte{progress, request}, checked[0])
 }
 
 func TestGuardrailsResponseBuffer_SSEDeclaredButRawJSONBody_WithheldInFull(t *testing.T) {
@@ -503,4 +585,124 @@ func TestGuardrailsResponseBuffer_NoLogForWellFormedResponse(t *testing.T) {
 	buf.Process(context.Background(), []byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"))
 	buf.Flush(context.Background())
 	require.Empty(t, logs.String())
+}
+
+func TestGuardrailsResponseBuffer_SSE_BOMPrefixedResultChecked(t *testing.T) {
+	// clients strip a stream-leading BOM, so a result behind one must still
+	// be recognised as the result and checked, not passed on as a keep-alive.
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"whole", []string{"\xEF\xBB\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+		{"split BOM", []string{"\xEF\xBB", "\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+		{"no BOM", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte {
+				return []byte("blocked")
+			})
+			var out []byte
+			for _, c := range tc.chunks {
+				out = append(out, buf.Process(context.Background(), []byte(c))...)
+			}
+			out = append(out, buf.Flush(context.Background())...)
+			require.Equal(t, "blocked", string(out))
+		})
+	}
+}
+
+func TestGuardrailsResponseBuffer_SSE_LimitCountsDelimiter(t *testing.T) {
+	// the limit covers the whole event, including the blank line that ends it
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n"
+	allow := func(_ context.Context, _ []byte) []byte { return nil }
+	for _, tc := range []struct {
+		name   string
+		limit  int
+		flush  bool // stream ends before the blank line arrives
+		wantOK bool
+	}{
+		{"complete event at the limit", len(result) + 1, false, true},
+		{"complete event over the limit", len(result), false, false},
+		{"flushed tail at the limit", len(result) + 1, true, true},
+		{"flushed tail over the limit", len(result), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, allow).withLimit(tc.limit, []byte("oversized"))
+			in := result + "\n"
+			if tc.flush {
+				in = result
+			}
+			out := append(buf.Process(context.Background(), []byte(in)), buf.Flush(context.Background())...)
+			if tc.wantOK {
+				require.Equal(t, result+"\n", string(out))
+			} else {
+				require.Equal(t, "oversized", string(out))
+			}
+		})
+	}
+}
+
+func TestGuardrailsResponseBuffer_SSE_AmbiguousEventsFailClosed(t *testing.T) {
+	// some clients split lines on a lone CR and some don't, and only one BOM
+	// at the start of the stream is ignored, so these can't be read the same
+	// way as every client: they fail closed rather than going out unchecked.
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}}"
+	bom := "\xEF\xBB\xBF"
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"two BOMs", []string{bom + bom + result + "\n\n"}},
+		{"two BOMs split", []string{bom + "\xEF", "\xBB\xBF" + result + "\n\n"}},
+		{"BOM on a later line", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}\n" + bom + "data: ,\"x\":1}\n\n"}},
+		{"lone CR after a comment", []string{": ka\r" + result + "\n\n"}},
+		{"lone CR inside data", []string{"data: {\"jsonrpc\":\"2.0\",\r\"id\":1}\n\n"}},
+		{"lone CR in the flushed tail", []string{": ka\r" + result}},
+		{"indented data line", []string{"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"secret\"}]}\n" +
+			" data: ,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"safe\"}]}\ndata: }\n\n"}},
+		{"tab-indented data line", []string{"\tdata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n"}},
+		{"line of spaces inside an event", []string{"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n \n" + result + "\n\n"}},
+		{"indented line in the flushed tail", []string{" " + result}},
+		{"form feed before data", []string{"\f" + result + "\n\n"}},
+		{"vertical tab before data", []string{"\v" + result + "\n\n"}},
+		{"no-break space before data", []string{"\u00a0" + result + "\n\n"}},
+		{"next line before data", []string{"\u0085" + result + "\n\n"}},
+		{"line of form feeds inside an event", []string{"data: {\"jsonrpc\":\"2.0\",\n\f\ndata: \"id\":1}\n\n"}},
+		{"after a held notification", []string{"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n", ": ka\r" + result + "\n\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil }).
+				withMalformed([]byte("malformed"))
+			var out []byte
+			for _, c := range tc.chunks {
+				out = append(out, buf.Process(context.Background(), []byte(c))...)
+			}
+			out = append(out, buf.Flush(context.Background())...)
+			require.Equal(t, "malformed", string(out))
+		})
+	}
+
+	// CRLF line endings and a single stream-leading BOM are read the same by
+	// every client, so they go through as normal
+	for _, in := range []string{": ka\r\n\r\n" + result + "\r\n\r\n", bom + result + "\n\n"} {
+		buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil }).
+			withMalformed([]byte("malformed"))
+		out := append(buf.Process(context.Background(), []byte(in)), buf.Flush(context.Background())...)
+		require.NotContains(t, string(out), "malformed", "input %q", in)
+		require.Contains(t, string(out), "secret")
+	}
+}
+
+func TestGuardrailsResponseBuffer_SSE_OnlyCommentsForwardedUnchecked(t *testing.T) {
+	// events with fields but no data are held like notifications, only pure
+	// comment events go straight through
+	result := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n"
+	for _, held := range []string{"event: ping\n\n", "id: 5\n\n", "retry: 10\n\n", ": c\nevent: x\n\n"} {
+		buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil })
+		require.Empty(t, buf.Process(context.Background(), []byte(held)), "input %q", held)
+		require.Equal(t, held+result, string(buf.Process(context.Background(), []byte(result))))
+	}
+	buf := newGuardrailsResponseBuffer(true, 1, func(_ context.Context, _ []byte) []byte { return nil })
+	require.Equal(t, ": a\n: b\r\n\n", string(buf.Process(context.Background(), []byte(": a\n: b\r\n\n"))))
 }

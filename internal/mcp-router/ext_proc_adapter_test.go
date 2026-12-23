@@ -1568,7 +1568,6 @@ func TestProcess202607_GuardrailsAllowed_BodyPassthrough(t *testing.T) {
 	// a plain JSON-RPC tool result with text content
 	toolResultBody := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello world"}]}}`)
 
-	// 2026-07-28 responses are always application/json, never SSE.
 	steps := append([]mockProcessServerMessageAndErr{requestHeadersStep202607()},
 		guardrailsResponseSteps(toolCallBody, toolResultBody, toolResultBody, "application/json")...)
 	mock := makeMockProcessServer(t, steps)
@@ -1580,7 +1579,7 @@ func TestProcess202607_GuardrailsAllowed_BodyPassthrough(t *testing.T) {
 
 // TestProcess202607_GuardrailsBlocked_ReplacementBody mirrors
 // TestProcess_GuardrailsBlocked_ReplacementBody for the 2026-07-28 protocol:
-// the replacement is plain JSON, not an SSE event.
+// a JSON response gets a plain JSON replacement, not an SSE event.
 func TestProcess202607_GuardrailsBlocked_ReplacementBody(t *testing.T) {
 	cache, err := session.NewCache()
 	require.NoError(t, err)
@@ -1795,6 +1794,377 @@ func TestProcess202607_GuardrailsFailClosedReplacementBody(t *testing.T) {
 			require.NoError(t, srv.Process(mock))
 			mock.verifyAllResponsesConsumed()
 		})
+	}
+}
+
+// 2026-07-28 upstreams may answer with text/event-stream; the replacement must
+// keep that framing or the client never sees a result (issue #1680). bodies are
+// literal so a builder mix-up fails here.
+func TestProcess202607_GuardrailsSSE_ReplacementBody(t *testing.T) {
+	toolCallBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"s1_echo","arguments":{}}}`)
+	sseEvent := func(result string) string {
+		return "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":" + result + "}\n\n"
+	}
+	secret := sseEvent(`{"content":[{"type":"text","text":"secret data"}],"resultType":"complete"}`)
+
+	for _, tc := range []struct {
+		name         string
+		contentType  string
+		checker      api.Checker
+		maxBodyBytes int64
+		toolResult   string
+		want         string
+	}{
+		{
+			name:        "allowed",
+			contentType: "text/event-stream",
+			checker:     &allowAllChecker{},
+			toolResult:  secret,
+			want:        secret,
+		},
+		{
+			name:        "blocked",
+			contentType: "text/event-stream",
+			checker:     &blockAllChecker{},
+			toolResult:  secret,
+			want:        "\n" + sseEvent(`{"content":[{"type":"text","text":"blocked by guardrails"}],"isError":true,"resultType":"complete"}`),
+		},
+		{
+			name:        "blocked with charset",
+			contentType: "Text/Event-Stream; charset=utf-8",
+			checker:     &blockAllChecker{},
+			toolResult:  secret,
+			want:        "\n" + sseEvent(`{"content":[{"type":"text","text":"blocked by guardrails"}],"isError":true,"resultType":"complete"}`),
+		},
+		{
+			// declared SSE but sent a bare JSON body: framed to match the header
+			name:        "allowed bare JSON body",
+			contentType: "text/event-stream",
+			checker:     &allowAllChecker{},
+			toolResult:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"secret data"}],"resultType":"complete"}}`,
+			want:        secret,
+		},
+		{
+			name:        "blocked bare JSON body",
+			contentType: "text/event-stream",
+			checker:     &blockAllChecker{},
+			toolResult:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"secret data"}],"resultType":"complete"}}`,
+			want:        "\n" + sseEvent(`{"content":[{"type":"text","text":"blocked by guardrails"}],"isError":true,"resultType":"complete"}`),
+		},
+		{
+			name:        "modified",
+			contentType: "text/event-stream",
+			checker:     &modifyAllChecker{content: "redacted"},
+			toolResult:  secret,
+			want:        "\n" + sseEvent(`{"content":[{"type":"text","text":"redacted"}],"resultType":"complete"}`),
+		},
+		{
+			name:        "modified input_required",
+			contentType: "text/event-stream",
+			checker:     &modifyAllChecker{content: "redacted"},
+			toolResult:  sseEvent(`{"content":[{"type":"text","text":"secret data"}],"inputRequests":{"a":{"method":"elicitation/create"}},"requestState":"s1","resultType":"input_required"}`),
+			want:        "\n" + sseEvent(`{"content":[{"type":"text","text":"redacted"}],"isError":true,"resultType":"complete"}`),
+		},
+		{
+			name:         "oversized",
+			contentType:  "text/event-stream",
+			checker:      &allowAllChecker{},
+			maxBodyBytes: int64(len(toolCallBody)),
+			toolResult:   sseEvent(`{"content":[{"type":"text","text":"` + strings.Repeat("x", len(toolCallBody)) + `"}],"resultType":"complete"}`),
+			want:         "\n" + sseEvent(`{"content":[{"type":"text","text":"response body exceeds configured size limit"}],"isError":true,"resultType":"complete"}`),
+		},
+		{
+			// complete event, but not JSON-RPC: checked and failed closed, not forwarded
+			name:        "undecodable event",
+			contentType: "text/event-stream",
+			checker:     &allowAllChecker{},
+			toolResult:  "event: message\ndata: secret data\n\n",
+			want:        string(routing.GuardrailsExtractionFailed(1, routing.BuildSSE202607ToolError)),
+		},
+		{
+			name:        "extraction failed",
+			contentType: "text/event-stream",
+			checker:     &allowAllChecker{},
+			toolResult:  "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"res",
+			want:        string(routing.GuardrailsExtractionFailed(1, routing.BuildSSE202607ToolError)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, err := session.NewCache()
+			require.NoError(t, err)
+
+			cfg := &config.MCPServersConfig{}
+			cfg.ApplyReload([]*config.MCPServer{{
+				Name:                "s1",
+				GuardrailsConfigIDs: []string{"cfg-1"},
+			}}, nil, "", tc.maxBodyBytes, nil, tc.checker)
+
+			srv := &ExtProcServer{
+				Logger:              slog.New(slog.NewTextHandler(os.Stdout, nil)),
+				SessionCache:        cache,
+				Router202607:        &stubRouterGuardrails{configIDs: []string{"cfg-1"}},
+				ResponseHandler2026: &bufferedResponseHandler{},
+			}
+			srv.RoutingConfig.Store(cfg)
+
+			steps := append([]mockProcessServerMessageAndErr{requestHeadersStep202607()},
+				guardrailsResponseSteps(toolCallBody, []byte(tc.toolResult), []byte(tc.want), tc.contentType)...)
+			mock := makeMockProcessServer(t, steps)
+
+			require.NoError(t, srv.Process(mock))
+			mock.verifyAllResponsesConsumed()
+		})
+	}
+}
+
+// blockContainingChecker blocks response text containing word.
+type blockContainingChecker struct{ word string }
+
+func (b *blockContainingChecker) CheckRequest(_ context.Context, _ string, _ json.RawMessage, _ []string) (*api.Decision, error) {
+	return &api.Decision{Status: api.StatusAllowed}, nil
+}
+
+func (b *blockContainingChecker) CheckResponse(_ context.Context, _ string, content []byte, _ []string) (*api.Decision, error) {
+	if bytes.Contains(content, []byte(b.word)) {
+		return &api.Decision{Status: api.StatusBlocked}, nil
+	}
+	return &api.Decision{Status: api.StatusAllowed}, nil
+}
+
+func (b *blockContainingChecker) Close() error { return nil }
+
+// an SSE tools/call response is held until the result arrives so every event
+// is checked first, except that server-to-client requests are released once
+// checked, since the upstream is waiting on the client's answer.
+func TestProcess_GuardrailsSSE_HoldsEarlierEvents(t *testing.T) {
+	toolCallBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"s1_echo","arguments":{}}}`)
+	event := func(msg string) string {
+		return "event: message\ndata: " + msg + "\n\n"
+	}
+	notification := func(method, params string) string {
+		return event(`{"jsonrpc":"2.0","method":"` + method + `","params":` + params + `}`)
+	}
+	request := func(method, params string) string {
+		return event(`{"jsonrpc":"2.0","id":99,"method":"` + method + `","params":` + params + `}`)
+	}
+	progress := notification("notifications/progress", `{"progressToken":"p1","progress":1,"message":"working"}`)
+	elicit := request("elicitation/create", `{"message":"pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string"}}}}`)
+	result := event(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"done"}],"resultType":"complete"}}`)
+	allowAll := &allowAllChecker{}
+	blockSecret := &blockContainingChecker{word: "secret"}
+
+	type chunk struct{ in, want string }
+	for _, tc := range []struct {
+		name    string
+		checker api.Checker
+		chunks  []chunk // the last one ends the stream
+	}{
+		{
+			name:    "notifications held until the result",
+			checker: allowAll,
+			chunks:  []chunk{{progress, ""}, {result, progress + result}},
+		},
+		{
+			name:    "blocked result still releases checked notifications",
+			checker: &blockContainingChecker{word: "done"},
+			chunks:  []chunk{{progress, ""}, {result, progress + "BLOCKED"}},
+		},
+		{
+			name:    "blocked progress message blocks the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{notification("notifications/progress", `{"progressToken":"p1","progress":1,"message":"secret"}`), ""},
+				{result, "BLOCKED"},
+			},
+		},
+		{
+			name:    "blocked log data blocks the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{notification("notifications/message", `{"level":"info","data":{"leak":["secret"]}}`), ""},
+				{result, "BLOCKED"},
+			},
+		},
+		{
+			name:    "unknown notification has every string checked",
+			checker: blockSecret,
+			chunks: []chunk{
+				{notification("notifications/custom", `{"a":{"b":["secret"]}}`), ""},
+				{result, "BLOCKED"},
+			},
+		},
+		{
+			name:    "redacted notification is blocked",
+			checker: &modifyAllChecker{content: "redacted"},
+			chunks:  []chunk{{progress, ""}, {result, "BLOCKED"}},
+		},
+		{
+			name:    "elicitation released with held events once checked",
+			checker: allowAll,
+			chunks:  []chunk{{progress, ""}, {elicit, progress + elicit}, {result, result}},
+		},
+		{
+			name:    "blocked elicitation message ends the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{request("elicitation/create", `{"message":"secret","requestedSchema":{"type":"object"}}`), "BLOCKED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "blocked elicitation schema ends the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{request("elicitation/create", `{"message":"pick","requestedSchema":{"properties":{"x":{"description":"secret"}}}}`), "BLOCKED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "earlier notification blocks the elicitation",
+			checker: blockSecret,
+			chunks: []chunk{
+				{notification("notifications/progress", `{"progressToken":"p1","progress":1,"message":"secret"}`), ""},
+				{elicit, "BLOCKED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "sampling request released once checked",
+			checker: blockSecret,
+			chunks: []chunk{
+				{request("sampling/createMessage", `{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":10}`),
+					request("sampling/createMessage", `{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":10}`)},
+				{result, result},
+			},
+		},
+		{
+			name:    "blocked sampling message ends the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{request("sampling/createMessage", `{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"secret"}]}]}],"maxTokens":10}`), "BLOCKED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "blocked sampling system prompt ends the call",
+			checker: blockSecret,
+			chunks: []chunk{
+				{request("sampling/createMessage", `{"messages":[],"systemPrompt":"secret","maxTokens":10}`), "BLOCKED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "unknown request released once checked",
+			checker: blockSecret,
+			chunks:  []chunk{{request("roots/list", `{}`), request("roots/list", `{}`)}, {result, result}},
+		},
+		{
+			name:    "blocked unknown request ends the call",
+			checker: blockSecret,
+			chunks:  []chunk{{request("custom/ask", `{"q":"secret"}`), "BLOCKED"}, {result, ""}},
+		},
+		{
+			name:    "keep-alive forwarded straight away",
+			checker: allowAll,
+			chunks:  []chunk{{progress + ": ping\n\n", ": ping\n\n"}, {result, progress + result}},
+		},
+		{
+			name:    "event clients read differently fails closed",
+			checker: allowAll,
+			chunks:  []chunk{{progress, ""}, {": ka\r" + strings.TrimPrefix(result, "event: message\n"), "FAILED"}},
+		},
+		{
+			name:    "indented data line hiding a duplicate key fails closed",
+			checker: blockSecret,
+			chunks: []chunk{
+				{"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"elicitation/create\",\"params\":{\"message\":\"secret\"}\n" +
+					" data: ,\"params\":{\"message\":\"safe\"}\ndata: }\n\n", "FAILED"},
+				{result, ""},
+			},
+		},
+		{
+			name:    "notification params riding on a result fails closed",
+			checker: blockSecret,
+			chunks: []chunk{
+				{"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"secret\"},\"result\":{\"content\":[]}}\n\n", "FAILED"},
+			},
+		},
+		{
+			name:    "case-variant params hiding notification text fails closed",
+			checker: blockSecret,
+			chunks: []chunk{
+				{"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"secret\"},\"PARAMS\":{}}\n\n", ""},
+				{result, "FAILED"},
+			},
+		},
+		{
+			name:    "form feed before a result fails closed",
+			checker: allowAll,
+			chunks:  []chunk{{strings.Replace(result, "\ndata:", "\n\fdata:", 1), "FAILED"}},
+		},
+	} {
+		for _, proto := range []struct {
+			name    string
+			headers mockProcessServerMessageAndErr
+			blocked string
+			failed  string
+		}{
+			{"2025", requestHeadersStep(), routing.BuildSSEToolError(1, "blocked by guardrails"), string(routing.GuardrailsExtractionFailed(1, routing.BuildSSEToolError))},
+			{"2026", requestHeadersStep202607(), routing.BuildSSE202607ToolError(1, "blocked by guardrails"), string(routing.GuardrailsExtractionFailed(1, routing.BuildSSE202607ToolError))},
+		} {
+			t.Run(proto.name+"/"+tc.name, func(t *testing.T) {
+				cache, err := session.NewCache()
+				require.NoError(t, err)
+
+				cfg := &config.MCPServersConfig{}
+				cfg.ApplyReload([]*config.MCPServer{{
+					Name:                "s1",
+					GuardrailsConfigIDs: []string{"cfg-1"},
+				}}, nil, "", 0, nil, tc.checker)
+
+				router := &stubRouterGuardrails{configIDs: []string{"cfg-1"}}
+				srv := &ExtProcServer{
+					Logger:              slog.New(slog.NewTextHandler(os.Stdout, nil)),
+					SessionCache:        cache,
+					Router:              router,
+					Router202607:        router,
+					ResponseHandler:     &bufferedResponseHandler{},
+					ResponseHandler2026: &bufferedResponseHandler{},
+				}
+				srv.RoutingConfig.Store(cfg)
+
+				steps := append([]mockProcessServerMessageAndErr{proto.headers},
+					guardrailsResponseSteps(toolCallBody, nil, nil, "text/event-stream")[:2]...)
+				for i, c := range tc.chunks {
+					want := []byte(strings.NewReplacer("BLOCKED", proto.blocked, "FAILED", proto.failed).Replace(c.want))
+					if len(want) == 0 {
+						want = nil
+					}
+					steps = append(steps, mockProcessServerMessageAndErr{
+						msg: &extProcV3.ProcessingRequest{
+							Request: &extProcV3.ProcessingRequest_ResponseBody{
+								ResponseBody: &extProcV3.HttpBody{Body: []byte(c.in), EndOfStream: i == len(tc.chunks)-1},
+							},
+						},
+						resp: []*extProcV3.ProcessingResponse{{
+							Response: &extProcV3.ProcessingResponse_ResponseBody{
+								ResponseBody: &extProcV3.BodyResponse{
+									Response: &extProcV3.CommonResponse{
+										BodyMutation: &extProcV3.BodyMutation{
+											Mutation: &extProcV3.BodyMutation_Body{Body: want},
+										},
+									},
+								},
+							},
+						}},
+					})
+				}
+				mock := makeMockProcessServer(t, steps)
+
+				require.NoError(t, srv.Process(mock))
+				mock.verifyAllResponsesConsumed()
+			})
+		}
 	}
 }
 
