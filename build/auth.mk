@@ -1,7 +1,7 @@
 ##@ Auth Examples
 
 .PHONY: auth-example-setup-no-vault
-auth-example-setup-no-vault: cert-manager-install kuadrant-install keycloak-install ## Setup auth example without Vault or token exchange (skips Vault install and AuthPolicy/token-exchange configs)
+auth-example-setup-no-vault: cert-manager-install kuadrant-install-local keycloak-install ## Setup auth example without Vault or token exchange (skips Vault install and AuthPolicy/token-exchange configs)
 	@echo "========================================="
 	@echo "Setting up OAuth Example (no Vault)"
 	@echo "========================================="
