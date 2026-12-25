@@ -24,4 +24,4 @@ type SessionCache interface {
 }
 
 // InitForClient defines a function for initializing an MCP server for a client.
-type InitForClient func(ctx context.Context, gatewayHost string, conf *config.MCPServer, passThroughHeaders map[string]string, clientElicitation bool, hairpinClientPool *clients.HairpinClientPool) (*mcp.ClientSession, error)
+type InitForClient func(ctx context.Context, gatewayHost string, conf *config.MCPServer, passThroughHeaders map[string]string, clientElicitation bool, hairpinClientPool *clients.HairpinClientPool, mintHeaders clients.HeaderMinter) (*mcp.ClientSession, error)

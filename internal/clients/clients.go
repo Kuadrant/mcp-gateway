@@ -109,10 +109,19 @@ func buildHairpinURL(gatewayHost, mcpPath string) string {
 	return "http://" + gatewayHost + mcpPath
 }
 
+// HeaderMinter returns headers that must be minted fresh for every hairpin
+// request (e.g. the short-lived backend-init token) rather than fixed when
+// the session is created.
+type HeaderMinter func() (map[string]string, error)
+
 // Initialize will create a new initialize and initialized request and return the associated client session.
 // This method makes a request back through the gateway to ensure any AuthPolicy is triggered.
-// The caller must set the routing key and mcp-init-host headers in passThroughHeaders before calling.
-func Initialize(ctx context.Context, gatewayHost string, conf *config.MCPServer, passThroughHeaders map[string]string, clientElicitation bool, hairpinClientPool *HairpinClientPool) (*mcp.ClientSession, error) {
+// The caller must set the mcp-init-host header in passThroughHeaders before calling.
+// mintHeaders, when non-nil, is called for every request on the returned session
+// (initialize, and the DELETE sent by Close) and its headers override
+// passThroughHeaders. The backend-init token expires within seconds, so a value
+// fixed at init is stale by the time the session is closed.
+func Initialize(ctx context.Context, gatewayHost string, conf *config.MCPServer, passThroughHeaders map[string]string, clientElicitation bool, hairpinClientPool *HairpinClientPool, mintHeaders HeaderMinter) (*mcp.ClientSession, error) {
 	mcpPath, err := conf.Path()
 	if err != nil {
 		return nil, err
@@ -125,6 +134,9 @@ func Initialize(ctx context.Context, gatewayHost string, conf *config.MCPServer,
 	base := hairpinHTTPClient.Transport
 	if base == nil {
 		base = http.DefaultTransport
+	}
+	if mintHeaders != nil {
+		base = &transport.MintedHeaderRoundTripper{Base: base, Mint: mintHeaders}
 	}
 	httpClient := &http.Client{
 		// the discover short circuit answers the SDK's server/discover
