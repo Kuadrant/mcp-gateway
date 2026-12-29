@@ -104,6 +104,7 @@ func (m *mcpBrokerImpl) privateScopeServersWithoutPrefix() map[config.UpstreamMC
 // prompts into stateful (2025) and stateless (2026) sets based on each
 // upstream server's supportedVersions. Broker meta-tools (those without
 // kuadrant/id) are included only in the stateful set.
+// Must be called under mcpLock (read or write).
 func (m *mcpBrokerImpl) rebuildProtocolCaches() {
 	// per-user servers with no prefix serve unroutable tools; exclude them
 	excluded := m.privateScopeServersWithoutPrefix()
@@ -124,7 +125,7 @@ func (m *mcpBrokerImpl) rebuildProtocolCaches() {
 		if _, isExcluded := excluded[id]; isExcluded {
 			continue
 		}
-		if !m.ServerSupportsVersion(id, protocol.Version2026) {
+		if !slices.Contains(m.serverProtocolVersionsLocked(id), protocol.Version2026) {
 			continue
 		}
 		meta := mgr.ToolsCacheMetadata()
@@ -174,14 +175,14 @@ func (m *mcpBrokerImpl) rebuildProtocolCaches() {
 			continue
 		}
 
-		if m.serverServesOnStatefulRoute(serverID) {
+		if supportsStatefulRoute(m.serverProtocolVersionsLocked(serverID)) {
 			statefulT.items = append(statefulT.items, m.statefulRouteTool(serverID, tool))
 			if !statefulServersSeen[serverID] {
 				statefulServersSeen[serverID] = true
 				statefulT.serverIDs = append(statefulT.serverIDs, serverID)
 			}
 		}
-		if m.ServerSupportsVersion(serverID, protocol.Version2026) {
+		if slices.Contains(m.serverProtocolVersionsLocked(serverID), protocol.Version2026) {
 			if _, fresh := freshToolServers[serverID]; !fresh {
 				statelessT.items = append(statelessT.items, tool)
 			}
@@ -217,14 +218,14 @@ func (m *mcpBrokerImpl) rebuildProtocolCaches() {
 		}
 		serverID := config.UpstreamMCPID(serverIDStr)
 
-		if m.serverServesOnStatefulRoute(serverID) {
+		if supportsStatefulRoute(m.serverProtocolVersionsLocked(serverID)) {
 			statefulP.items = append(statefulP.items, prompt)
 			if !statefulServersSeen[serverID] {
 				statefulServersSeen[serverID] = true
 				statefulP.serverIDs = append(statefulP.serverIDs, serverID)
 			}
 		}
-		if m.ServerSupportsVersion(serverID, protocol.Version2026) {
+		if slices.Contains(m.serverProtocolVersionsLocked(serverID), protocol.Version2026) {
 			statelessP.items = append(statelessP.items, prompt)
 			if !statelessServersSeen[serverID] {
 				statelessServersSeen[serverID] = true

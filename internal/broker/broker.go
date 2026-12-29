@@ -1084,28 +1084,36 @@ func (m *mcpBrokerImpl) IsReady() bool {
 // serverProtocolVersions returns the protocol versions the given upstream
 // supports, lazily populating the cache from the manager on first access.
 // Returns nil if the server is unknown or has not reported versions yet.
+// Must NOT be called while holding mcpLock; use serverProtocolVersionsLocked.
 func (m *mcpBrokerImpl) serverProtocolVersions(id config.UpstreamMCPID) []string {
-	// try cached value first
 	if val, ok := m.serverVersions.Load(id); ok {
 		if versions, ok := val.([]string); ok {
 			return versions
 		}
 	}
-
-	// cache miss: query the manager and populate cache
 	m.mcpLock.RLock()
+	defer m.mcpLock.RUnlock()
+	return m.serverProtocolVersionsLocked(id)
+}
+
+// serverProtocolVersionsLocked is serverProtocolVersions for callers that
+// already hold mcpLock (read or write). Holding it until the versions are
+// stored keeps a concurrent deregistration from being undone.
+func (m *mcpBrokerImpl) serverProtocolVersionsLocked(id config.UpstreamMCPID) []string {
+	if val, ok := m.serverVersions.Load(id); ok {
+		if versions, ok := val.([]string); ok {
+			return versions
+		}
+	}
 	mgr, found := m.mcpServers[id]
-	m.mcpLock.RUnlock()
 	if !found {
 		return nil
 	}
-
 	versions := mgr.SupportedVersions()
 	if versions == nil {
 		return nil
 	}
-
-	// cache for next time, keeping a value a concurrent reconnect just stored
+	// keep a value a concurrent reconnect just stored
 	if val, loaded := m.serverVersions.LoadOrStore(id, versions); loaded {
 		if current, ok := val.([]string); ok {
 			return current

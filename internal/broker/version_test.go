@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -183,4 +184,52 @@ func TestOnConfigChange_ConnectReplacesCachedVersions(t *testing.T) {
 		return !b.ServerSupportsVersion(server.ID(), protocol.Version2026) && b.ServerSupportsVersion(server.ID(), "2025-03-26")
 	}, 5*time.Second, 20*time.Millisecond)
 	require.NoError(t, b.Shutdown(context.Background()))
+}
+
+// rebuilding under mcpLock must not take the lock again: a waiting writer
+// blocks the nested read lock, and both goroutines hang.
+func TestOnUpstreamVersionsChanged_WaitingWriterDoesNotDeadlock(t *testing.T) {
+	b := NewBroker(slog.Default(), WithDiscoveryToolsEnabled(false)).(*mcpBrokerImpl)
+	b.serverVersions.Store(config.UpstreamMCPID("changed"), []string{"2025-11-25"})
+	b.mcpServers["changed"] = &mockActiveServer{supportedVersions: []string{"2025-11-25", "2026-07-28"}}
+
+	// the rebuild reads the uncached server's versions while a writer waits
+	writerDone := make(chan struct{})
+	b.mcpServers["uncached"] = &hookedVersionsServer{onRoutingRefresh: func() {
+		go func() {
+			b.mcpLock.Lock()
+			defer b.mcpLock.Unlock()
+			close(writerDone)
+		}()
+		// TryRLock fails once a writer is waiting
+		for b.mcpLock.TryRLock() {
+			b.mcpLock.RUnlock()
+			time.Sleep(time.Millisecond)
+		}
+	}}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.onUpstreamVersionsChanged("changed")
+	}()
+	for _, ch := range []chan struct{}{done, writerDone} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("deadlock: rebuild re-entered mcpLock while a writer was waiting")
+		}
+	}
+}
+
+// hookedVersionsServer runs a hook the first time the routing table reads it
+type hookedVersionsServer struct {
+	mockActiveServer
+	once             sync.Once
+	onRoutingRefresh func()
+}
+
+func (s *hookedVersionsServer) SupportsVersion(string) bool {
+	s.once.Do(s.onRoutingRefresh)
+	return false
 }
