@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing/synctest"
 
 	"k8s.io/utils/ptr"
 
@@ -2799,4 +2800,68 @@ func TestRouter202511_StatelessOnlyPromptRejected(t *testing.T) {
 	require.Equal(t, 200, decision.Error.StatusCode)
 	require.Contains(t, decision.Error.JSONRPCErr, "-32602")
 	require.Contains(t, decision.Error.JSONRPCErr, "Prompt not found")
+}
+
+// a caller disconnecting during backend init must not fail other callers
+// waiting on the same init
+func TestRouter202511_SharedInitSurvivesCallerCancel(t *testing.T) {
+	// built outside the bubble: the elicitation map starts a goroutine that never exits
+	servers := []*config.MCPServer{{Name: "server1", URL: "http://server1.local/mcp", Hostname: "server1.local", State: "Enabled"}}
+	router, _ := newTestRouter(t, servers, map[string]string{"tool": "server1"}, nil)
+
+	synctest.Test(t, func(t *testing.T) {
+		token := router.JWTManager.Generate() // issued on the bubble's clock
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var inits atomic.Int32
+		router.InitForClient = func(ctx context.Context, _ string, _ *config.MCPServer, _ map[string]string, _ bool, _ *clients.HairpinClientPool) (*mcp.ClientSession, error) {
+			inits.Add(1)
+			close(started)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+			}
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			impl := &mcp.Implementation{Name: "test", Version: "0.0.1"}
+			if _, err := mcp.NewServer(impl, nil).Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			session, err := mcp.NewClient(impl, nil).Connect(ctx, clientTransport, nil)
+			if err == nil {
+				t.Cleanup(func() { _ = session.Close() })
+			}
+			return session, err
+		}
+
+		call := func(ctx context.Context) <-chan *Decision {
+			decision := make(chan *Decision, 1)
+			go func() {
+				decision <- router.RouteRequest(ctx, &Request{Parsed: &MCPRequest{
+					ID:      1,
+					JSONRPC: "2.0",
+					Method:  MethodToolCall,
+					Params:  map[string]any{"name": "tool"},
+					Headers: map[string]string{SessionHeader: token},
+				}})
+			}()
+			return decision
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		first := call(ctx)
+		<-started
+		second := call(t.Context())
+		synctest.Wait() // second is now waiting on the first caller's init
+
+		cancel()
+		synctest.Wait()
+		close(release)
+
+		<-first
+		decision := <-second
+		require.Nil(t, decision.Error)
+		require.Equal(t, "server1.local", decision.Authority)
+		require.Equal(t, int32(1), inits.Load())
+	})
 }
