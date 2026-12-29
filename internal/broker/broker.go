@@ -655,11 +655,7 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 			continue
 		}
 		manager.SetLegacyToolsMaxAge(m.legacyToolsMaxAgeFor(ctx, mcpServer))
-		manager.SetOnConnect(func() {
-			m.mcpLock.RLock()
-			defer m.mcpLock.RUnlock()
-			m.refreshRoutingTable()
-		})
+		manager.SetOnConnect(func() { m.onUpstreamVersionsChanged(mcpServer.ID()) })
 		m.logger.InfoContext(ctx, "Starting manager for", "mcpID", mcpServer.ID())
 		m.mcpServers[mcpServer.ID()] = manager.Start(ctx)
 	}
@@ -692,6 +688,26 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 	m.vsLock.Unlock()
 
 	m.refreshRoutingTable()
+}
+
+// onUpstreamVersionsChanged refreshes the state derived from an upstream's
+// supported protocol versions. The manager calls it after a connect that
+// changed them.
+func (m *mcpBrokerImpl) onUpstreamVersionsChanged(id config.UpstreamMCPID) {
+	m.mcpLock.RLock()
+	defer m.mcpLock.RUnlock()
+
+	m.refreshRoutingTable()
+
+	man, ok := m.mcpServers[id]
+	if !ok {
+		return
+	}
+	// on the first connect nothing was partitioned by the old versions, and
+	// registering the tools rebuilds the protocol caches
+	if _, reconnect := m.serverVersions.Swap(id, man.SupportedVersions()); reconnect {
+		m.rebuildProtocolCaches()
+	}
 }
 
 // legacyToolsMaxAgeFor returns the server's legacyToolsMaxAge override, or the
@@ -1089,8 +1105,12 @@ func (m *mcpBrokerImpl) serverProtocolVersions(id config.UpstreamMCPID) []string
 		return nil
 	}
 
-	// cache for next time
-	m.serverVersions.Store(id, versions)
+	// cache for next time, keeping a value a concurrent reconnect just stored
+	if val, loaded := m.serverVersions.LoadOrStore(id, versions); loaded {
+		if current, ok := val.([]string); ok {
+			return current
+		}
+	}
 	return versions
 }
 

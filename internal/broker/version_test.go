@@ -3,11 +3,15 @@ package broker
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/Kuadrant/mcp-gateway/internal/broker/upstream"
 	"github.com/Kuadrant/mcp-gateway/internal/config"
+	"github.com/Kuadrant/mcp-gateway/internal/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBroker_ServerSupportsVersion(t *testing.T) {
@@ -120,4 +124,63 @@ func TestDiscoveredProtocolVersions(t *testing.T) {
 	if len(got) != 1 || len(got["ns/a"]) != 2 {
 		t.Fatalf("DiscoveredProtocolVersions() = %v, want only ns/a with two versions", got)
 	}
+}
+
+// regression (#1721): the versions cached on the first connect were kept when a
+// reconnect changed them, so tools/list and server/discover disagreed with the
+// routing table.
+func TestOnUpstreamVersionsChanged_RefreshesDerivedState(t *testing.T) {
+	serverID := config.UpstreamMCPID("server1")
+	tests := []struct {
+		name          string
+		before, after []string
+		wantStateless int
+	}{
+		{name: "gains 2026", before: []string{"2025-11-25"}, after: []string{"2025-11-25", "2026-07-28"}, wantStateless: 1},
+		{name: "loses 2026", before: []string{"2025-11-25", "2026-07-28"}, after: []string{"2025-11-25"}, wantStateless: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := NewBroker(slog.Default(), WithDiscoveryToolsEnabled(false)).(*mcpBrokerImpl)
+			mgr := &mockActiveServer{supportedVersions: tt.before}
+			b.mcpServers[serverID] = mgr
+			b.gatewayServer.AddTools(upstream.GatewayTool{
+				Tool:    mcp.Tool{Name: "tool1", InputSchema: objectSchema, Meta: map[string]any{"kuadrant/id": string(serverID)}},
+				Handler: upstream.NoopToolHandler,
+			})
+			require.Len(t, b.statelessTools.Load().serverIDs, 1-tt.wantStateless)
+
+			mgr.supportedVersions = tt.after
+			b.onUpstreamVersionsChanged(serverID)
+
+			require.Equal(t, slices.Contains(tt.after, protocol.Version2026), b.ServerSupportsVersion(serverID, protocol.Version2026))
+			require.Equal(t, tt.after, b.computeGatewaySupportedVersions())
+			require.Len(t, b.statelessTools.Load().serverIDs, tt.wantStateless)
+			require.Len(t, b.statefulTools.Load().serverIDs, 1)
+		})
+	}
+}
+
+// a manager that was already deregistered must not bring its versions back
+func TestOnUpstreamVersionsChanged_IgnoresUnknownServer(t *testing.T) {
+	b := NewBroker(slog.Default(), WithDiscoveryToolsEnabled(false)).(*mcpBrokerImpl)
+	b.onUpstreamVersionsChanged("gone")
+	require.Nil(t, b.computeGatewaySupportedVersions())
+}
+
+// covers the wiring: a connecting manager replaces versions cached earlier
+func TestOnConfigChange_ConnectReplacesCachedVersions(t *testing.T) {
+	up := fakeUpstream(t, "t1", "sess", 0)
+	defer up.Close()
+
+	b := NewBroker(slog.Default(), WithDiscoveryToolsEnabled(false)).(*mcpBrokerImpl)
+	server := &config.MCPServer{Name: "server-one", URL: up.URL, Prefix: "s1_"}
+	b.serverVersions.Store(server.ID(), []string{protocol.Version2026})
+
+	b.OnConfigChange(context.Background(), &config.MCPServersConfig{Servers: []*config.MCPServer{server}})
+
+	require.Eventually(t, func() bool {
+		return !b.ServerSupportsVersion(server.ID(), protocol.Version2026) && b.ServerSupportsVersion(server.ID(), "2025-03-26")
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, b.Shutdown(context.Background()))
 }
