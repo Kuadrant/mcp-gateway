@@ -576,6 +576,10 @@ func (r *Router202511) validateSession(sessionID string) *RouterError {
 	return nil
 }
 
+// sessionInitTimeout matches the ext_proc message_timeout, after which envoy
+// has already failed the request
+const sessionInitTimeout = 10 * time.Second
+
 func (r *Router202511) initializeMCPServerSession(ctx context.Context, mcpReq *MCPRequest) (string, error) {
 	ctx, initSpan := tracer().Start(ctx, "mcp-router.session-init",
 		trace.WithAttributes(
@@ -594,6 +598,9 @@ func (r *Router202511) initializeMCPServerSession(ctx context.Context, mcpReq *M
 
 	groupKey := mcpReq.GetSessionID() + "/" + mcpReq.ServerName
 	result, err, _ := r.initGroup.Do(groupKey, func() (any, error) {
+		// the result is shared, so one caller disconnecting must not fail the others
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionInitTimeout)
+		defer cancel()
 		exists, err := r.SessionCache.GetSession(ctx, mcpReq.GetSessionID())
 		if err != nil {
 			return "", NewRouterErrorf(500, "failed to check for existing session: %w", err)
