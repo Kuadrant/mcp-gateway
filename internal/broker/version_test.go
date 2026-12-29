@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,4 +233,72 @@ type hookedVersionsServer struct {
 func (s *hookedVersionsServer) SupportsVersion(string) bool {
 	s.once.Do(s.onRoutingRefresh)
 	return false
+}
+
+// a rebuild that read the old versions must not publish after the rebuild a
+// version change triggered.
+func TestRebuildProtocolCaches_OlderRebuildDoesNotPublishLast(t *testing.T) {
+	b := NewBroker(slog.Default(), WithDiscoveryToolsEnabled(false)).(*mcpBrokerImpl)
+	id := config.UpstreamMCPID("server1")
+	paused, resume := make(chan struct{}), make(chan struct{})
+	server := &pausingSchemaServer{
+		negotiatedMockServer: negotiatedMockServer{
+			mockActiveServer: mockActiveServer{supportedVersions: []string{"2025-11-25", "2026-07-28"}},
+			negotiated:       "2026-07-28",
+		},
+		pause: func() {
+			close(paused)
+			<-resume
+		},
+	}
+	b.serverVersions.Store(id, []string{"2025-11-25"})
+	for _, name := range []string{"one", "two"} {
+		b.gatewayServer.AddTools(upstream.GatewayTool{
+			Tool:    mcp.Tool{Name: name, InputSchema: objectSchema, Meta: map[string]any{"kuadrant/id": string(id)}},
+			Handler: upstream.NoopToolHandler,
+		})
+	}
+
+	// registered last: adding tools rebuilds the caches too
+	b.mcpServers[id] = server
+
+	// pauses on the second tool, with the first already sorted by the old versions
+	older := make(chan struct{})
+	go func() {
+		defer close(older)
+		b.mcpLock.RLock()
+		defer b.mcpLock.RUnlock()
+		b.rebuildProtocolCaches()
+	}()
+	<-paused
+
+	newer := make(chan struct{})
+	go func() {
+		defer close(newer)
+		b.onUpstreamVersionsChanged(id)
+	}()
+	// let the newer rebuild finish, or wait for the older one
+	select {
+	case <-newer:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(resume)
+	<-older
+	<-newer
+
+	require.Len(t, b.toolsForProtocol(true), 2)
+}
+
+// pausingSchemaServer runs pause on the second StatefulOutputSchema call
+type pausingSchemaServer struct {
+	negotiatedMockServer
+	calls atomic.Int32
+	pause func()
+}
+
+func (s *pausingSchemaServer) StatefulOutputSchema(served string) (any, bool) {
+	if s.calls.Add(1) == 2 {
+		s.pause()
+	}
+	return s.negotiatedMockServer.StatefulOutputSchema(served)
 }

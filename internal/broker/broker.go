@@ -109,6 +109,10 @@ type mcpBrokerImpl struct {
 	// mcpLock, so overlapping reloads could interleave. lock order is
 	// reloadMu before mcpLock; never taken on the request path.
 	reloadMu sync.Mutex
+	// protocolCachesMu serialises rebuildProtocolCaches, which runs under a
+	// shared mcpLock, so an older rebuild can't publish last. lock order is
+	// mcpLock before protocolCachesMu.
+	protocolCachesMu sync.Mutex
 
 	// gatewayServer wraps the mcp.Server and tracks tools/prompts
 	gatewayServer *gatewayServer

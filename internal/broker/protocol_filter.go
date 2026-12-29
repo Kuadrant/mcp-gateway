@@ -106,6 +106,9 @@ func (m *mcpBrokerImpl) privateScopeServersWithoutPrefix() map[config.UpstreamMC
 // kuadrant/id) are included only in the stateful set.
 // Must be called under mcpLock (read or write).
 func (m *mcpBrokerImpl) rebuildProtocolCaches() {
+	m.protocolCachesMu.Lock()
+	defer m.protocolCachesMu.Unlock()
+
 	// per-user servers with no prefix serve unroutable tools; exclude them
 	excluded := m.privateScopeServersWithoutPrefix()
 
