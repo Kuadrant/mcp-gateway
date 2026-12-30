@@ -584,12 +584,8 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 		man.handleConnectionFailure(ctx, span, fmt.Errorf("failed to connect to upstream mcp %s : %w", man.mcp.ID(), err), numberOfTools, numberOfPrompts)
 		return
 	}
-	// there may be an active client so we also ping
-	if err := man.mcp.Ping(ctx); err != nil {
-		man.handleConnectionFailure(ctx, span, fmt.Errorf("upstream mcp failed to ping server %s : %w", man.mcp.ID(), err), numberOfTools, numberOfPrompts)
-		return
-	}
-	man.logger.Info("upstream negotiated", "name", man.mcp.GetName(), "upstream", man.mcp.ID(), "supported-versions", man.mcp.SupportedVersions())
+	// before the ping: Connect has already published the new versions, so state
+	// derived from them must follow even if the ping fails
 	if man.onConnect != nil {
 		versions := slices.Sorted(slices.Values(man.mcp.SupportedVersions()))
 		if !slices.Equal(versions, man.lastVersions) {
@@ -597,6 +593,12 @@ func (man *MCPManager) manage(ctx context.Context, event eventType) {
 			man.onConnect()
 		}
 	}
+	// there may be an active client so we also ping
+	if err := man.mcp.Ping(ctx); err != nil {
+		man.handleConnectionFailure(ctx, span, fmt.Errorf("upstream mcp failed to ping server %s : %w", man.mcp.ID(), err), numberOfTools, numberOfPrompts)
+		return
+	}
+	man.logger.Info("upstream negotiated", "name", man.mcp.GetName(), "upstream", man.mcp.ID(), "supported-versions", man.mcp.SupportedVersions())
 
 	serverAttr := attribute.String("server_name", man.mcp.GetName())
 

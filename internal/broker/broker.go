@@ -109,6 +109,10 @@ type mcpBrokerImpl struct {
 	// mcpLock, so overlapping reloads could interleave. lock order is
 	// reloadMu before mcpLock; never taken on the request path.
 	reloadMu sync.Mutex
+	// protocolCachesMu serialises rebuildProtocolCaches, which runs under a
+	// shared mcpLock, so an older rebuild can't publish last. lock order is
+	// mcpLock before protocolCachesMu.
+	protocolCachesMu sync.Mutex
 
 	// gatewayServer wraps the mcp.Server and tracks tools/prompts
 	gatewayServer *gatewayServer
@@ -655,11 +659,7 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 			continue
 		}
 		manager.SetLegacyToolsMaxAge(m.legacyToolsMaxAgeFor(ctx, mcpServer))
-		manager.SetOnConnect(func() {
-			m.mcpLock.RLock()
-			defer m.mcpLock.RUnlock()
-			m.refreshRoutingTable()
-		})
+		manager.SetOnConnect(func() { m.onUpstreamVersionsChanged(mcpServer.ID()) })
 		m.logger.InfoContext(ctx, "Starting manager for", "mcpID", mcpServer.ID())
 		m.mcpServers[mcpServer.ID()] = manager.Start(ctx)
 	}
@@ -692,6 +692,26 @@ func (m *mcpBrokerImpl) startManagers(ctx context.Context, servers []*config.MCP
 	m.vsLock.Unlock()
 
 	m.refreshRoutingTable()
+}
+
+// onUpstreamVersionsChanged refreshes the state derived from an upstream's
+// supported protocol versions. The manager calls it after a connect that
+// changed them.
+func (m *mcpBrokerImpl) onUpstreamVersionsChanged(id config.UpstreamMCPID) {
+	m.mcpLock.RLock()
+	defer m.mcpLock.RUnlock()
+
+	m.refreshRoutingTable()
+
+	man, ok := m.mcpServers[id]
+	if !ok {
+		return
+	}
+	// on the first connect nothing was partitioned by the old versions, and
+	// registering the tools rebuilds the protocol caches
+	if _, reconnect := m.serverVersions.Swap(id, man.SupportedVersions()); reconnect {
+		m.rebuildProtocolCaches()
+	}
 }
 
 // legacyToolsMaxAgeFor returns the server's legacyToolsMaxAge override, or the
@@ -1068,29 +1088,41 @@ func (m *mcpBrokerImpl) IsReady() bool {
 // serverProtocolVersions returns the protocol versions the given upstream
 // supports, lazily populating the cache from the manager on first access.
 // Returns nil if the server is unknown or has not reported versions yet.
+// Must NOT be called while holding mcpLock; use serverProtocolVersionsLocked.
 func (m *mcpBrokerImpl) serverProtocolVersions(id config.UpstreamMCPID) []string {
-	// try cached value first
 	if val, ok := m.serverVersions.Load(id); ok {
 		if versions, ok := val.([]string); ok {
 			return versions
 		}
 	}
-
-	// cache miss: query the manager and populate cache
 	m.mcpLock.RLock()
+	defer m.mcpLock.RUnlock()
+	return m.serverProtocolVersionsLocked(id)
+}
+
+// serverProtocolVersionsLocked is serverProtocolVersions for callers that
+// already hold mcpLock (read or write). Holding it until the versions are
+// stored keeps a concurrent deregistration from being undone.
+func (m *mcpBrokerImpl) serverProtocolVersionsLocked(id config.UpstreamMCPID) []string {
+	if val, ok := m.serverVersions.Load(id); ok {
+		if versions, ok := val.([]string); ok {
+			return versions
+		}
+	}
 	mgr, found := m.mcpServers[id]
-	m.mcpLock.RUnlock()
 	if !found {
 		return nil
 	}
-
 	versions := mgr.SupportedVersions()
 	if versions == nil {
 		return nil
 	}
-
-	// cache for next time
-	m.serverVersions.Store(id, versions)
+	// keep a value a concurrent reconnect just stored
+	if val, loaded := m.serverVersions.LoadOrStore(id, versions); loaded {
+		if current, ok := val.([]string); ok {
+			return current
+		}
+	}
 	return versions
 }
 

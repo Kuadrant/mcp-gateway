@@ -2453,3 +2453,22 @@ func TestMCPManager_manage_StatelessListToolsFailuresOverHTTP(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPManager_manage_OnConnectRunsWhenPingFails(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mock := newMockMCP("test-server", "test_")
+	mock.pingErr = fmt.Errorf("ping timeout")
+
+	manager, err := NewUpstreamMCPManager(mock, newMockToolsAdderDeleter(), nil, logger, 0, InvalidToolPolicyFilterOut)
+	require.NoError(t, err)
+	calls := 0
+	manager.SetOnConnect(func() { calls++ })
+
+	manager.manage(context.Background(), eventTypeTimer)
+	require.False(t, manager.GetStatus().Ready)
+	require.Equal(t, 1, calls, "the new versions are live, so the callback must run")
+
+	mock.pingErr = nil
+	manager.manage(context.Background(), eventTypeTimer)
+	require.Equal(t, 1, calls, "the versions did not change again")
+}
